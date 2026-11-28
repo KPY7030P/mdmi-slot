@@ -7618,6 +7618,34 @@ static int ribbon_hits(int ch)
 	return ribbon_count(ch, UI_T_RIBBON + 1, UI_T_RIBBON + 256) + ribbon_count(ch, UI_T_RIBBON_HOLD + 1, UI_T_RIBBON_HOLD + 256);
 }
 
+// Stage 64 (D103): -1 while channel ch's dot (sprite ch) is hidden, 0 when its 2x2 square touches a set
+// point of the curve's tiles (1020 + 12ch, c33-38 on rows R-1 and R), 1 when it doesn't.
+static int dot_off_curve(int ch)
+{
+	const int y = mdmi_engine_test_vdp(engine, 0, 0xF400 + 8 * ch) & 0x3FF;
+	if (y == 0) {
+		return -1;
+	}
+	const int dx = (mdmi_engine_test_vdp(engine, 0, 0xF406 + 8 * ch) & 0x1FF) - 128 - 33 * 8;
+	const int dy = y - 128 - (SCREEN_ROW(ch) - 1) * 8;
+	for (int py = dy; py <= dy + 1; py++) {
+		for (int px = dx; px <= dx + 1; px++) {
+			if (px < 0 || px >= 48 || py < 0 || py >= 16) {
+				continue;
+			}
+			const int tile = screen_tile(33 + px / 8, SCREEN_ROW(ch) - 1 + py / 8);
+			if (tile < 1020 + 12 * ch || tile >= 1020 + 12 * ch + 12) {
+				continue;
+			}
+			const uint16_t word = mdmi_engine_test_vdp(engine, 0, (uint32_t)tile * 32 + (uint32_t)(py & 7) * 4 + (uint32_t)((px & 7) >> 2) * 2);
+			if (word >> (12 - 4 * (px & 3)) & 0xF) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
 static void test_screen_ribbon(void)
 {
 	printf("    the ribbon, the note flash and the noise\n");
@@ -7739,16 +7767,6 @@ static void test_screen_ribbon(void)
 	printf("      dot: Y %d before, %d with the note at X %d then %d, %d after the release; %d curve cells\n", dot_hidden_before, dot_y, dot_x0, dot_x1, dot_hidden_after, curve_cells);
 	check(dot_hidden_before == 0 && dot_y >= 128 && dot_x1 > dot_x0 && dot_hidden_after == 0 && curve_cells >= 6,
 		"screen: an FM note's dot comes with it, runs along its curve and is hidden after the release");
-	// A Note Off starts the release where the dot is: no jump in height (art-director, 24a3).
-	midi(0x90, 60, 100);
-	rom_frames(4);
-	const int held_y = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
-	midi(0x80, 60, 0);
-	rom_frames(2);
-	const int released_y = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
-	render(900);
-	printf("      dot at the Note Off: Y %d held, %d two frames into the release\n", held_y, released_y);
-	check(held_y >= 128 && released_y >= held_y && released_y <= held_y + 3, "screen: the release starts where the dot is, without a jump");
 
 	// 24a3: the dots hide while the CC 83 view is on and come back after it.
 	midi(0x90, 60, 100);
@@ -7927,6 +7945,68 @@ static void test_screen_vdp_whole(void)
 	check(vint_words <= 40 && vint_lines <= 10 && outside == 0, "screen: the VInt writes at most 40 words in at most 10 lines, all in VBlank (D67)");
 	// D67: 120, or 170 where the time-bounded slice can't make 120 (it measured 145).
 	checkf(rom_stat(ROM_UI_STAT_CURVE_LAG_MAX) <= 170, "screen: the curves and bars are rebuilt within %u frames, at most 170 (N, D67)", rom_stat(ROM_UI_STAT_CURVE_LAG_MAX));
+}
+
+// Stage 64 (D103), after the last test: its thousand frames would move the ROM's frame phase under the
+// screen's judges (as stage 56's show number did).
+static void test_dot_curve(void)
+{
+	printf("    the FM dot on its curve (stage 64)\n");
+	mdmi_engine_test_ram_write(engine, ROM_UI_TEST_OFF, 0);
+	// The tests before leave channel 1 with their own voices: three of the ROM's programs, set here.
+	// Stage 64 (D103): the dot rides its curve in every frame: notes let go in the attack, the decay, the
+	// held part and after it, and a curve changed under a held note (CC 58, operator 4's SL).
+	static const int PROGRAMS[3] = {0, 18, 33};
+	static const int HOLD[6] = {1, 3, 8, 20, 50, 120};
+	int shown = 0, off = 0, worst_program = -1, worst_hold = -1, worst_x = 0, worst_y = 0;
+	int cc_before[3], cc_after[3], cc_shown[3];
+	for (int k = 0; k < 3; k++) {
+		midi(0xC0, (uint8_t)PROGRAMS[k], 0);
+		render(900);
+		cc_before[k] = cc_after[k] = -1;
+		cc_shown[k] = 0;
+		for (int n = 0; n < 7; n++) {
+			midi(0x90, 60, 100);
+			const int hold = n < 6 ? HOLD[n] : 150;
+			for (int f = 0; f < hold + 300; f++) {
+				if (f == hold) {
+					midi(0x80, 60, 0);
+				}
+				if (n == 6 && f == 100) {
+					cc_before[k] = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
+					midi(0xB0, 58, 100);
+				}
+				rom_frames(1);
+				const int at = dot_off_curve(0);
+				shown += at >= 0;
+				if (n == 6 && f > 100 && f < hold && at >= 0) {
+					cc_shown[k]++;
+					cc_after[k] = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
+				}
+				if (at > 0) {
+					off++;
+					worst_program = PROGRAMS[k];
+					worst_hold = hold;
+					worst_x = (mdmi_engine_test_vdp(engine, 0, 0xF406) & 0x1FF) - 128 - 33 * 8;
+					worst_y = (mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF) - 128 - (SCREEN_ROW(0) - 1) * 8;
+				}
+				if (f > hold && at < 0) {
+					break;
+				}
+			}
+			render(300);
+		}
+		printf("      program %d: dot Y %d held before CC 58, %d after it (%d frames shown after the CC)\n", PROGRAMS[k], cc_before[k], cc_after[k], cc_shown[k]);
+	}
+	midi(0xC0, 0, 0);
+	render(300);
+	printf("      dot on its curve: %d frames shown, %d off it (last: program %d, note held %d frames, dot at %d, %d)\n", shown, off, worst_program, worst_hold, worst_x, worst_y);
+	check(shown > 900 && off == 0, "screen: the FM dot touches its curve in every frame of the attack, decay, held part and release, three programs");
+	bool moved = true;
+	for (int k = 0; k < 3; k++) {
+		moved = moved && cc_before[k] >= 128 && cc_after[k] >= 128 && cc_after[k] != cc_before[k] && cc_shown[k] > 10;
+	}
+	check(moved, "screen: CC 58 under a held note moves the dot with its new curve, and the dot shows on it");
 }
 
 static void test_screen(void)
@@ -8763,6 +8843,7 @@ int main(int argc, char **argv)
 	if (argc == 3 && !strcmp(argv[2], "--screen")) {
 		// Stage 24a: the screen's test alone, while its timing is worked on.
 		test_screen();
+		test_dot_curve();
 		printf("%s: %d failed\n", failures ? "FAILED" : "PASSED", failures);
 		return failures;
 	}
@@ -8864,6 +8945,9 @@ int main(int argc, char **argv)
 	// Stage 62 after the last: its blocks come after every judge and every test of history.
 	test_reset();
 	test_pitch_edges();
+	// Stage 64 after the last, for the same reason.
+	test_reset();
+	test_dot_curve();
 	const float wait_last = mdmi_engine_test_take_owner_wait(engine);
 	const float wait_no_restart = wait_last > owner_wait_max ? wait_last : owner_wait_max;
 	mdmi_engine_stats stats = mdmi_engine_get_stats(engine);

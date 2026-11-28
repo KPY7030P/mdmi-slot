@@ -2126,6 +2126,32 @@ static bool hover_says(HWND window, const char *path, int x, int y, const char *
 	return said;
 }
 
+// Stage 64 (D103): the FM dots on their curves, for the eye (reg_test checks every frame): FM 2 let go
+// (release), FM 3 held (held part), FM 4 just struck (attack, decay), in OFF, TV and AV from one stalled frame.
+static void stage64(HWND window, const char *dir)
+{
+	click(window, BUTTON_ROM_X, BUTTON_Y);
+	send_midi(0x91, 60, 110);
+	run_ms(250);
+	send_midi(0x92, 64, 110);
+	run_ms(700);
+	send_midi(0x81, 60, 0);
+	send_midi(0x93, 67, 110);
+	run_ms(60);
+	Sleep(400);
+	static const int X[3] = {591, 627, 663};
+	static const char *const NAMES[3] = {"stage64-dot-off", "stage64-dot-tv", "stage64-dot-av"};
+	for (int look = 0; look < 3; look++) {
+		click(window, X[look], 40);
+		capture(window);
+		save_bmp(dir, NAMES[look]);
+	}
+	click(window, X[0], 40);
+	send_midi(0x82, 64, 0);
+	send_midi(0x83, 67, 0);
+	run_ms(1500);
+}
+
 // Stage 61 (ROADMAP "Этап 61"): Russian names cut by whole letters to the room in pixels, a cancelled
 // LOAD gives the hint back at once, a long .tyi name with a dot inside keeps its whole stem.
 static void stage61(HWND window, const char *dir)
@@ -2535,8 +2561,8 @@ int main(int argc, char **argv)
 		int rom_with_notes = count_not_black(HEADER_H, HEIGHT);
 		CHECK(rom_with_notes > 1000, "ROM screen is drawn (%d pixels)", rom_with_notes);
 		save_bmp(argv[2], "rom");
-		// Stage 36 (D81): the TV switch. With no process calls the engine fills its ring and stops, so
-		// the ROM's frame stands still: OFF, RGB, COMP and OFF again all draw the same frame.
+		// Stages 36 and 64 (D81, D103): the TV switch OFF TV AV. With no process calls the engine fills its
+		// ring and stops, so the ROM's frame stands still: OFF, TV, AV and OFF again all draw the same frame.
 		// check_tv.py compares the looks with the model; here: OFF is the frame at x2 as before, the
 		// frame is the same after the looks (they only read it), and what a look costs.
 		{
@@ -2555,12 +2581,12 @@ int main(int argc, char **argv)
 			LARGE_INTEGER hz, t0, t1;
 			QueryPerformanceFrequency(&hz);
 			double ms[2] = {0, 0};
-			static const char *const NAMES[2] = {"tv-rgb", "tv-comp"};
+			static const char *const NAMES[2] = {"tv-tv", "tv-av"};
 			int changed[2] = {0, 0};
 			for (int look = 0; look < 2; look++) {
 				// The click draws the window, the look worked out for every line of the frame.
 				QueryPerformanceCounter(&t0);
-				click(window, look ? 650 : 615, 40);
+				click(window, look ? 663 : 627, 40);
 				QueryPerformanceCounter(&t1);
 				capture(window);
 				ms[look] = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart;
@@ -2573,15 +2599,33 @@ int main(int argc, char **argv)
 			capture(window);
 			QueryPerformanceCounter(&t1);
 			const double cached = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart;
-			click(window, 585, 40);
+			// Stage 64: where the label TV stood (542-573) the mouse does nothing and the footer is quiet;
+			// over a cell the footer names its look.
+			// Captured at once, as dac_footer: pumping lets the real pointer's move in; no process call, so
+			// the ROM's frame stays still.
+			SendMessageA(window, WM_MOUSEMOVE, 0, MAKELPARAM(627, 40));
+			capture(window);
+			const bool tv_hint = footer_says("TV: CRT, SOFT BEAM AND LINES", COLOR_LABEL);
+			save_bmp(argv[2], "stage64-switch-over-tv");
+			SendMessageA(window, WM_MOUSEMOVE, 0, MAKELPARAM(556, 40));
+			click(window, 556, 40);
+			capture(window);
+			const bool label_gone = !footer_says("TV", COLOR_LABEL) && count_not_black_in(542, 573, 32, 50) == 0;
+			int kept = 0;
+			for (int i = 54 * WIDTH; i < (54 + 448) * WIDTH; i++) {
+				kept += pixels[i] != off[i];
+			}
+			save_bmp(argv[2], "stage64-switch-av");
+			CHECK(tv_hint && label_gone && kept > 1000, "TV switch: the footer names TV over its cell; no label left of OFF, a click there keeps AV (%d px off OFF)", kept);
+			click(window, 591, 40);
 			QueryPerformanceCounter(&t0);
 			capture(window);
 			QueryPerformanceCounter(&t1);
 			const double plain = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart;
-			printf("    TV look: the window drawn with every line worked out, RGB %.1f ms, COMP %.1f ms; again from the kept lines %.1f ms; OFF %.1f ms\n", ms[0], ms[1], cached, plain);
+			printf("    TV look: the window drawn with every line worked out, TV %.1f ms, AV %.1f ms; again from the kept lines %.1f ms; OFF %.1f ms\n", ms[0], ms[1], cached, plain);
 			const int same = !memcmp(off + 54 * WIDTH, pixels + 54 * WIDTH, 448 * WIDTH * sizeof(uint32_t));
 			CHECK(blocks == 0 && changed[0] > 1000 && changed[1] > 1000 && same,
-				"TV switch: OFF draws the frame at x2 (%d uneven blocks), RGB and COMP draw it otherwise (%d, %d px), OFF again is the same frame bit for bit", blocks, changed[0], changed[1]);
+				"TV switch: OFF draws the frame at x2 (%d uneven blocks), TV and AV draw it otherwise (%d, %d px), OFF again is the same frame bit for bit", blocks, changed[0], changed[1]);
 		}
 		static uint32_t before[WIDTH * HEIGHT];
 		memcpy(before, pixels, sizeof(pixels));
@@ -5097,6 +5141,7 @@ int main(int argc, char **argv)
 
 		window = stage55(window, gui, parent, argv[2]);
 		stage61(window, argv[2]);
+		stage64(window, argv[2]);
 
 		// A host may destroy our parent before telling us, then attach the same view again.
 		DestroyWindow(parent);

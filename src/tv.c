@@ -1,11 +1,14 @@
-// Stage 36 (D81): the ROM screen as on a TV, the model of docs/design/tv-look.md (from the study
-// build/tv-look/make_tv.py; tools/test/check_tv.py holds it in numpy and checks this against it).
+// Stages 36 and 64 (D81, D103): the ROM screen as on a TV, the model of docs/design/tv-look.md
+// (tools/test/check_tv.py holds it in numpy and checks this against it).
 //
-// Each H40 pixel is held for 16 subsamples; the colour subcarrier is 30 of them (1.875 pixels) and has
-// the same phase on every line and frame. COMP: s = Y + I sin p + Q cos p; the TV takes luma as the
-// mean over one cycle and demodulates the rest twice through 45-subsample means. Both looks then take
-// the TV's gamma (2.5 against the monitor's 2.2) and draw each line as a bright and a dark window row,
-// the dark one filling in on bright colours. Window column 2x + k samples subsample 16x + 4 + 8k.
+// Both looks give each window column a light h per channel (0..1, after the TV's gamma 2.5 against the
+// monitor's 2.2), then draw a ROM line as two window rows: the line itself, 1.10 h, and the gap under it,
+// lit by the beams of the line above and below: 1.10 (w(h) + w(h below)) / 2, w(h) = h (0.40 + 0.45 h).
+// TV: a clean signal; the beam spreads a quarter of a point into each neighbour, 0.2 0.6 0.2 over window
+// columns. AV: composite. Each H40 pixel is held for 16 subsamples; the colour subcarrier is 30 of them
+// (1.875 pixels) and has the same phase on every line and frame. s = Y + I sin p + Q cos p; the TV takes
+// luma as the mean over one cycle and demodulates the rest twice through 45-subsample means. Window
+// column 2x + k samples subsample 16x + 4 + 8k.
 #include "tv.h"
 
 #include <math.h>
@@ -15,18 +18,22 @@
 
 #define TV_W 320
 #define TV_H_MAX 240
+#define COLS (2 * TV_W)
 #define SUB 16
 #define N (TV_W * SUB)
 #define CYCLE 30
 #define CHROMA 45
 #define GAMMA_STEPS 4096
+#define GAIN 1.10f
 
 struct tv_cache {
 	int look;
 	int height;
 	bool valid[TV_H_MAX];
 	uint32_t source[TV_H_MAX][TV_W];
-	uint32_t out[TV_H_MAX][2][2 * TV_W];
+	// Per line: the line's window row, and the light its beam gives the gaps above and below it.
+	uint32_t line[TV_H_MAX][COLS];
+	uint32_t gap[TV_H_MAX][COLS];
 };
 
 tv_cache *tv_cache_new(void)
@@ -40,7 +47,7 @@ void tv_cache_free(tv_cache *cache)
 }
 
 static float gamma_table[GAMMA_STEPS + 1];
-static uint32_t rgb_rows[2][256];
+static float gamma_byte[256];
 static float sin2[CYCLE], cos2[CYCLE];
 static bool tables_made;
 
@@ -50,10 +57,7 @@ static void make_tables(void)
 		gamma_table[i] = (float)pow((double)i / GAMMA_STEPS, 2.5 / 2.2);
 	}
 	for (int v = 0; v < 256; v++) {
-		const double g = pow(v / 255.0, 2.5 / 2.2);
-		const double bright = fmin(1.0, 1.15 * g), dark = fmin(1.0, 1.15 * g * (0.25 + 0.50 * g));
-		rgb_rows[0][v] = (uint32_t)(bright * 255 + 0.5);
-		rgb_rows[1][v] = (uint32_t)(dark * 255 + 0.5);
+		gamma_byte[v] = (float)pow(v / 255.0, 2.5 / 2.2);
 	}
 	for (int i = 0; i < CYCLE; i++) {
 		const double p = 2 * 3.14159265358979323846 * i / CYCLE;
@@ -104,7 +108,8 @@ static uint32_t channel_byte(float v)
 	return (uint32_t)(v * 255 + 0.5f);
 }
 
-static void composite_line(const uint32_t *source, uint32_t *bright, uint32_t *dark)
+// AV: the light of each window column, h[column][channel].
+static void composite_light(const uint32_t *source, float (*h)[3])
 {
 	static float s[N], y[N], ci[N], cq[N], i1[N], q1[N];
 	static double prefix[N + CHROMA + 1], prefix_i[N + CHROMA + 1], prefix_q[N + CHROMA + 1];
@@ -128,31 +133,57 @@ static void composite_line(const uint32_t *source, uint32_t *bright, uint32_t *d
 	box_all(cq, CHROMA, q1, prefix);
 	prefix_of(i1, CHROMA, prefix_i);
 	prefix_of(q1, CHROMA, prefix_q);
-	for (int col = 0; col < 2 * TV_W; col++) {
+	for (int col = 0; col < COLS; col++) {
 		const int k = (col / 2) * SUB + 4 + 8 * (col & 1);
 		const float i = (float)((prefix_i[k + CHROMA] - prefix_i[k]) / CHROMA);
 		const float q = (float)((prefix_q[k + CHROMA] - prefix_q[k]) / CHROMA);
 		const float l = y[k];
-		const float rgb[3] = {l + 0.956f * i + 0.621f * q, l - 0.272f * i - 0.647f * q, l - 1.106f * i + 1.703f * q};
-		uint32_t hi = 0, lo = 0;
-		for (int ch = 0; ch < 3; ch++) {
-			const float line = tv_gamma(rgb[ch]);
-			hi = hi << 8 | channel_byte(1.15f * line);
-			lo = lo << 8 | channel_byte(1.15f * line * (0.25f + 0.50f * line));
-		}
-		bright[col] = hi;
-		dark[col] = lo;
+		h[col][0] = tv_gamma(l + 0.956f * i + 0.621f * q);
+		h[col][1] = tv_gamma(l - 0.272f * i - 0.647f * q);
+		h[col][2] = tv_gamma(l - 1.106f * i + 1.703f * q);
 	}
 }
 
-static void rgb_line(const uint32_t *source, uint32_t *bright, uint32_t *dark)
+// TV: each point held for two window columns, the beam 0.2 0.6 0.2 over columns, edges repeated.
+static void clean_light(const uint32_t *source, float (*h)[3])
 {
-	for (int x = 0; x < TV_W; x++) {
-		const uint32_t p = source[x];
-		const uint32_t hi = rgb_rows[0][p >> 16 & 0xFF] << 16 | rgb_rows[0][p >> 8 & 0xFF] << 8 | rgb_rows[0][p & 0xFF];
-		const uint32_t lo = rgb_rows[1][p >> 16 & 0xFF] << 16 | rgb_rows[1][p >> 8 & 0xFF] << 8 | rgb_rows[1][p & 0xFF];
-		bright[2 * x] = bright[2 * x + 1] = hi;
-		dark[2 * x] = dark[2 * x + 1] = lo;
+	for (int col = 0; col < COLS; col++) {
+		const int left = col > 0 ? col - 1 : 0, right = col < COLS - 1 ? col + 1 : COLS - 1;
+		const uint32_t a = source[left / 2], p = source[col / 2], b = source[right / 2];
+		for (int ch = 0; ch < 3; ch++) {
+			const int shift = 16 - 8 * ch;
+			h[col][ch] = 0.2f * gamma_byte[a >> shift & 0xFF] + 0.6f * gamma_byte[p >> shift & 0xFF] + 0.2f * gamma_byte[b >> shift & 0xFF];
+		}
+	}
+}
+
+static void tv_line(int look, const uint32_t *source, uint32_t *line, uint32_t *gap)
+{
+	static float h[COLS][3];
+	if (look == TV_AV) {
+		composite_light(source, h);
+	} else {
+		clean_light(source, h);
+	}
+	for (int col = 0; col < COLS; col++) {
+		uint32_t lit = 0, beam = 0;
+		for (int ch = 0; ch < 3; ch++) {
+			const float v = h[col][ch] < 0 ? 0 : h[col][ch] > 1 ? 1 : h[col][ch];
+			lit = lit << 8 | channel_byte(GAIN * v);
+			beam = beam << 8 | channel_byte(GAIN * v * (0.40f + 0.45f * v));
+		}
+		line[col] = lit;
+		gap[col] = beam;
+	}
+}
+
+// The gap under a line: the mean of its beam and the next line's, by channel, rounded up.
+static void gap_row(const uint32_t *upper, const uint32_t *lower, uint32_t *out)
+{
+	for (int col = 0; col < COLS; col++) {
+		const uint32_t a = upper[col], b = lower ? lower[col] : 0;
+		const uint32_t even = (a & 0xFF00FF) + (b & 0xFF00FF) + 0x010001, odd = (a & 0x00FF00) + (b & 0x00FF00) + 0x000100;
+		out[col] = (even >> 1 & 0xFF00FF) | (odd >> 1 & 0x00FF00);
 	}
 }
 
@@ -167,28 +198,35 @@ void tv_draw(tv_cache *cache, int look, const uint32_t *frame, int stride, int h
 		cache->look = look;
 		cache->height = height;
 	}
-	static uint32_t line[TV_W], rows[2][2 * TV_W];
-	for (int y = 0; y < height; y++) {
-		for (int x = 0; x < TV_W; x++) {
-			line[x] = frame[y * stride + x] & 0xFFFFFF;
-		}
-		uint32_t *bright = rows[0], *dark = rows[1];
-		if (cache) {
-			bright = cache->out[y][0];
-			dark = cache->out[y][1];
-		}
-		if (!cache || !cache->valid[y] || memcmp(cache->source[y], line, sizeof(line))) {
-			if (look == TV_COMP) {
-				composite_line(line, bright, dark);
-			} else {
-				rgb_line(line, bright, dark);
+	// Without a cache, two lines of rows, the one drawn and the one under it.
+	static uint32_t lines[2][COLS], gaps[2][COLS];
+	static uint32_t source[TV_W];
+	uint32_t *line_of[2] = {NULL, NULL}, *gap_of[2] = {NULL, NULL};
+	for (int y = 0; y <= height; y++) {
+		// Line y is worked out (or taken from the cache); line y - 1 is drawn once its lower neighbour is known.
+		if (y < height) {
+			for (int x = 0; x < TV_W; x++) {
+				source[x] = frame[y * stride + x] & 0xFFFFFF;
 			}
+			uint32_t *line = lines[y & 1], *gap = gaps[y & 1];
 			if (cache) {
-				memcpy(cache->source[y], line, sizeof(line));
-				cache->valid[y] = true;
+				line = cache->line[y];
+				gap = cache->gap[y];
 			}
+			if (!cache || !cache->valid[y] || memcmp(cache->source[y], source, sizeof(source))) {
+				tv_line(look, source, line, gap);
+				if (cache) {
+					memcpy(cache->source[y], source, sizeof(source));
+					cache->valid[y] = true;
+				}
+			}
+			line_of[y & 1] = line;
+			gap_of[y & 1] = gap;
 		}
-		memcpy(out + (2 * y) * out_stride, bright, sizeof(rows[0]));
-		memcpy(out + (2 * y + 1) * out_stride, dark, sizeof(rows[1]));
+		if (y > 0) {
+			const int above = (y - 1) & 1;
+			memcpy(out + (2 * (y - 1)) * out_stride, line_of[above], sizeof(lines[0]));
+			gap_row(gap_of[above], y < height ? gap_of[y & 1] : NULL, out + (2 * (y - 1) + 1) * out_stride);
+		}
 	}
 }

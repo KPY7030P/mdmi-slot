@@ -1,6 +1,6 @@
-# Stage 36 (D81): checks the window's TV looks against the model of docs/design/tv-look.md, the study's
-# make_tv.py at the window's x2. gui_test saves the ROM page three times from one stalled ROM frame:
-# <prefix>-tv-off.bmp, -tv-rgb.bmp, -tv-comp.bmp. The frame is read from the OFF shot (x2, left 40, top 54), each
+# Stages 36 and 64 (D81, D103): checks the window's TV looks against the model of docs/design/tv-look.md
+# at the window's x2. gui_test saves the ROM page three times from one stalled ROM frame:
+# <prefix>-tv-off.bmp, -tv-tv.bmp, -tv-av.bmp. The frame is read from the OFF shot (x2, left 40, top 54), each
 # look worked out here and compared with the shot within 2 levels a channel.
 # Run: python -I check_tv.py <prefix of the shots>
 import os
@@ -39,18 +39,35 @@ def composite(rgb):
     return np.stack([y + 0.956 * i + 0.621 * q, y - 0.272 * i - 0.647 * q, y - 1.106 * i + 1.703 * q], axis=-1)
 
 
-def crt2(sub):
-    xs = ((np.arange(W * 2) + 0.5) * SUB / 2).astype(int)
-    line = np.clip(sub[:, xs, :], 0, 1) ** (2.5 / 2.2)
+GAIN = 1.10
+
+
+def crt2(h):
+    """h: the light of each window column (H x 2W x 3, after the TV's gamma). A line's row is 1.10 h; the
+    gap under it is lit by its beam and the next line's: 1.10 (w(h) + w(h below)) / 2, w = h (0.40 + 0.45 h),
+    black below the last line."""
+    h = np.clip(h, 0, 1)
+    beam = GAIN * h * (0.40 + 0.45 * h)
+    below = np.zeros_like(beam)
+    below[:-1] = beam[1:]
     out = np.empty((H * 2, W * 2, 3))
-    out[0::2] = line
-    out[1::2] = line * (0.25 + 0.50 * line)
-    return np.clip(out * 1.15, 0, 1)
+    out[0::2] = GAIN * h
+    out[1::2] = (beam + below) / 2
+    return np.clip(out, 0, 1)
+
+
+def light(rgb, kind):
+    if kind == "av":
+        xs = ((np.arange(W * 2) + 0.5) * SUB / 2).astype(int)
+        return np.clip(composite(rgb)[:, xs, :], 0, 1) ** (2.5 / 2.2)
+    # TV: a clean signal, the beam 0.2 0.6 0.2 over window columns, edges repeated.
+    g = np.repeat(rgb ** (2.5 / 2.2), 2, axis=1)
+    p = np.pad(g, ((0, 0), (1, 1), (0, 0)), mode="edge")
+    return 0.2 * p[:, :-2] + 0.6 * p[:, 1:-1] + 0.2 * p[:, 2:]
 
 
 def look(rgb, kind):
-    sub = np.repeat(rgb, SUB, axis=1) if kind == "rgb" else composite(rgb)
-    return (crt2(sub) * 255 + 0.5).astype(np.int32)
+    return (crt2(light(rgb, kind)) * 255 + 0.5).astype(np.int32)
 
 
 def shot(prefix, name):
@@ -66,7 +83,7 @@ def main():
     if not rgb.any():
         print("FAIL: the ROM frame is black")
         failed += 1
-    for kind in ("rgb", "comp"):
+    for kind in ("tv", "av"):
         got = shot(folder, f"tv-{kind}.bmp")
         want = look(rgb, kind)
         diff = np.abs(got - want)

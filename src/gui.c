@@ -6587,18 +6587,20 @@ static void send_screen_names(mdmi_gui *g)
 	free(names);
 }
 
-// Stage 36 (D81, docs/design/tv-look.md 1): the ROM page's TV switch between the header and the
-// picture: the label TV, then OFF, RGB and COMP.
+// Stages 36 and 64 (D81, D103, docs/design/tv-look.md 1): the ROM page's TV switch between the header
+// and the picture: OFF, TV and AV, no label.
 #define TV_SW_Y 32
 #define TV_SW_H 18
-static const int TV_CELL_X[4] = {542, 568, 604, 640}, TV_CELL_W[4] = {24, 34, 34, 40};
-static const char *const TV_CELL_TEXT[4] = {"TV", "OFF", "RGB", "COMP"};
+#define TV_CELLS 3
+#define TV_CELL_W 34
+static const int TV_CELL_X[TV_CELLS] = {574, 610, 646};
+static const char *const TV_CELL_TEXT[TV_CELLS] = {"OFF", "TV", "AV"};
 
-// The cell of the TV switch at x, y: 0 the label, 1-3 a look, -1 none.
+// The look of the TV switch at x, y (TV_OFF, TV_CRT, TV_AV), -1 none.
 static int tv_cell_at(int x, int y)
 {
-	for (int i = 0; i < 4 && y >= TV_SW_Y && y < TV_SW_Y + TV_SW_H; i++) {
-		if (x >= TV_CELL_X[i] && x < TV_CELL_X[i] + TV_CELL_W[i]) {
+	for (int i = 0; i < TV_CELLS && y >= TV_SW_Y && y < TV_SW_Y + TV_SW_H; i++) {
+		if (x >= TV_CELL_X[i] && x < TV_CELL_X[i] + TV_CELL_W) {
 			return i;
 		}
 	}
@@ -6608,12 +6610,12 @@ static int tv_cell_at(int x, int y)
 static void draw_tv_switch(mdmi_gui *g)
 {
 	const int over = g->file_over ? -1 : tv_cell_at(g->mouse_x, g->mouse_y);
-	for (int i = 0; i < 4; i++) {
-		const bool chosen = i > 0 && i - 1 == *g->source.tv_look;
-		const uint32_t back = chosen ? C_TEXT : i > 0 && i == over ? C_LINE : C_CELL;
-		const uint32_t ink = chosen ? C_BG : i > 0 && i == over ? C_TEXT : C_LABEL;
-		fill(g, TV_CELL_X[i], TV_SW_Y, TV_CELL_W[i], TV_SW_H, back);
-		text(g, TV_CELL_X[i] + (TV_CELL_W[i] - (int)strlen(TV_CELL_TEXT[i]) * 6 + 1) / 2, TV_SW_Y + 6, TV_CELL_TEXT[i], ink, 1);
+	for (int i = 0; i < TV_CELLS; i++) {
+		const bool chosen = i == *g->source.tv_look;
+		const uint32_t back = chosen ? C_TEXT : i == over ? C_LINE : C_CELL;
+		const uint32_t ink = chosen ? C_BG : i == over ? C_TEXT : C_LABEL;
+		fill(g, TV_CELL_X[i], TV_SW_Y, TV_CELL_W, TV_SW_H, back);
+		text(g, TV_CELL_X[i] + (TV_CELL_W - (int)strlen(TV_CELL_TEXT[i]) * 6 + 1) / 2, TV_SW_Y + 6, TV_CELL_TEXT[i], ink, 1);
 	}
 }
 
@@ -6622,7 +6624,7 @@ static bool tv_hint(mdmi_gui *g, char *hint, size_t size)
 	if (g->file_over || *g->source.page != PAGE_ROM) {
 		return false;
 	}
-	static const char *const HINTS[4] = {"TV OFF: ROM PIXELS AS THEY ARE", "TV OFF: ROM PIXELS AS THEY ARE", "RGB: CONSOLE ON A CRT BY SCART", "COMP: COMPOSITE TV, BLUR AND RAINBOW"};
+	static const char *const HINTS[TV_CELLS] = {"OFF: ROM PIXELS AS THEY ARE", "TV: CRT, SOFT BEAM AND LINES", "AV: COMPOSITE TV, BLUR AND RAINBOW"};
 	const int cell = tv_cell_at(g->mouse_x, g->mouse_y);
 	if (cell < 0) {
 		return false;
@@ -7366,8 +7368,8 @@ static void on_down(mdmi_gui *g, int x, int y)
 	if (*g->source.page == PAGE_ROM) {
 		// Stage 36: a look of the TV switch, a view like the page (no undo, no knob).
 		const int cell = g->file_over ? -1 : tv_cell_at(x, y);
-		if (cell > 0) {
-			*g->source.tv_look = (uint8_t)(cell - 1);
+		if (cell >= 0) {
+			*g->source.tv_look = (uint8_t)cell;
 			refresh(g);
 		}
 		return;
