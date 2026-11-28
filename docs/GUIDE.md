@@ -253,16 +253,20 @@ number. A project stores pairs of id and value, so a knob added later starts at 
   with FMS 7 start their vibrato within 0.2 cents of each other, without the reset up to 160 cents apart.
   The chip has one LFO: the reset moves every channel's vibrato and AM. On a console the prescaler isn't
   reset (the start wanders by up to 1/128 of a cycle) and AM jumps to its step 0; README.
-- TV look (stage 36, D81, `docs/design/tv-look.md`): the ROM page's switch `TV: OFF | RGB | COMP` over the
-  picture's right edge draws the ROM's frame as the console looks on a TV, in the window only. `src/tv.c`
-  (`tv_draw`) reads the 320-wide frame and writes the window's 640x448: RGB is the TV's gamma (2.5 against
-  2.2) and scanlines (a bright and a dark window row per line, the dark one filling in on bright colours),
-  COMP first a cheap composite TV (16 subsamples a pixel, the subcarrier every 30, the same phase on every
-  line; luma the mean over a cycle, chroma demodulated through two 45-subsample means). A line unchanged
-  since the last frame is taken from the kept result. Another width draws as OFF. `rom->pixels`, the ROM and
+- TV look (stages 36 and 64, D81, D103, `docs/design/tv-look.md`): the ROM page's switch `OFF | TV | AV` over
+  the picture's right edge draws the ROM's frame as the console looks on a TV, in the window only. `src/tv.c`
+  (`tv_draw`) reads the 320-wide frame and writes the window's 640x448. A signal gives each window column a
+  light h after the TV's gamma (2.5 against 2.2): TV a clean RGB signal through a set's amplifier, 0.1 0.2 0.4
+  0.2 0.1 over window columns; AV a cheap composite TV (16 subsamples a pixel, the subcarrier every 30, the same
+  phase on every line; luma the mean over a cycle, chroma demodulated through two 45-subsample means). Then one
+  tube for both: a halo of bright light (13 columns, also from the lines above and below), a line's row and the
+  gap row under it lit by the beams of that line and the next, a slot mask over 3 window columns, and the
+  glass (black lifted, corners darker). A line keeps its light and halo while its source is unchanged; its two
+  window rows are worked out again when lines y - 1 .. y + 2 changed. Another width draws as OFF. The stored byte keeps its
+  numbers: 1 was RGB and now loads as TV, 2 was COMP and is AV. `rom->pixels`, the ROM and
   the sound are untouched; test snapshots are OFF unless a test chooses. The view block's fourth byte keeps
   the choice. `gui_test` checks OFF is the frame at x2 and the frame unchanged after the looks;
-  `tools/test/check_tv.py` checks RGB and COMP against the numpy model within 2 levels.
+  `tools/test/check_tv.py` checks TV and AV against the numpy model within 2 levels.
 - DAC Enable: MIDI channel 6 plays drum samples, chosen by note, with no FM voice of its own. Since stage
   19 (D49, `docs/research/pcm4.md`) the driver is SGDK's PCM4: four voices mixed on the Z80 at one rate,
   `ROM_PCM4_HZ` 15236 Hz as BlastEm plays it (3579545 / 223 = 16052 on a console). Our ROM writes the

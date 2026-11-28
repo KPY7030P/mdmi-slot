@@ -2598,6 +2598,92 @@ static int compare_ints(const void *a, const void *b)
 	return *(const int *)a - *(const int *)b;
 }
 
+// Stages 24c, 37 and 66: the copy's changes against the driver's trace `rom_in` (left as it is). The
+// driver's trace first takes its free stretches shorter than DAC_GAP_MS between two busy ones as busy:
+// a steal or a retrigger frees the voice's bits for up to a ROM frame while the sample goes on (stage 64:
+// 17 ms on one frame phase, output 6 sounding all through), and sampled once a millisecond, that edge
+// falls either side of one frame; two frames is the tolerance the delays already have. The copy's trace
+// stays as it is: a short gap there would be the copy's defect. Returns the changes missing either way.
+#define DAC_GAP_MS (2 * DAC_BLOCK_MS)
+static int dac_shown_judge(const uint8_t *rom_in, bool talk, int *edges_out, int *outliers_out, int *low, int *high, int *median_out)
+{
+	static uint8_t rom[DAC_SHOWN_MS];
+	memcpy(rom, rom_in, sizeof(rom));
+	for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+		for (int t = 1; t < shown_ms; t++) {
+			if ((rom[t - 1] >> v & 1) && !(rom[t] >> v & 1)) {
+				int end = t;
+				while (end < shown_ms && !(rom[end] >> v & 1)) {
+					end++;
+				}
+				if (end < shown_ms && end - t < DAC_GAP_MS) {
+					for (int u = t; u < end; u++) {
+						rom[u] |= (uint8_t)(1 << v);
+					}
+				}
+				t = end;
+			}
+		}
+	}
+	// Every change of the copy, voice by voice, found again in the driver and how much later.
+	int delays[256], edges = 0, missing = 0;
+	for (int t = 1; t < shown_ms; t++) {
+		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+			const int was = shown_copy[t - 1] >> v & 1, now = shown_copy[t] >> v & 1;
+			if (was == now) {
+				continue;
+			}
+			// The copy reckons a sample's end from its blocks, the driver ends it on its block: up to
+			// a block either way (the stage's definition: within a block of PCM4).
+			int found = INT32_MIN;
+			for (int u = t - DAC_BLOCK_MS > 1 ? t - DAC_BLOCK_MS : 1; u < t + 200 && u < shown_ms && found == INT32_MIN; u++) {
+				found = (rom[u - 1] >> v & 1) == was && (rom[u] >> v & 1) == now ? u - t : INT32_MIN;
+			}
+			if (found == INT32_MIN) {
+				if (talk && missing < 6) {
+					printf("    the copy's voice %d %s at %d ms: not in the driver\n", v + 1, now ? "starts" : "ends", t);
+				}
+				missing++;
+			} else if (edges < 256) {
+				delays[edges++] = found;
+			}
+		}
+	}
+	// And no change of the driver that the copy didn't make before it.
+	int unseen = 0;
+	for (int t = 1; t < shown_ms; t++) {
+		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+			const int was = rom[t - 1] >> v & 1, now = rom[t] >> v & 1;
+			if (was == now) {
+				continue;
+			}
+			bool made = false;
+			for (int u = t + DAC_BLOCK_MS < shown_ms - 1 ? t + DAC_BLOCK_MS : shown_ms - 1; u > t - 200 && u > 0 && !made; u--) {
+				made = (shown_copy[u - 1] >> v & 1) == was && (shown_copy[u] >> v & 1) == now;
+			}
+			if (talk && !made && unseen < 6) {
+				printf("    the driver's voice %d %s at %d ms: not in the copy\n", v + 1, now ? "starts" : "ends", t);
+			}
+			unseen += !made;
+		}
+	}
+	missing += unseen;
+	int sorted[256];
+	memcpy(sorted, delays, sizeof(int) * (size_t)edges);
+	qsort(sorted, (size_t)edges, sizeof(int), compare_ints);
+	const int median = edges ? sorted[edges / 2] : 0;
+	int outliers = 0;
+	for (int i = 0; i < edges; i++) {
+		outliers += abs(delays[i] - median) > 34;
+	}
+	*edges_out = edges;
+	*outliers_out = outliers;
+	*low = edges ? sorted[0] : 0;
+	*high = edges ? sorted[edges - 1] : 0;
+	*median_out = median;
+	return missing;
+}
+
 static void test_dac_shown(void)
 {
 	dac_set set = {0};
@@ -2664,81 +2750,30 @@ static void test_dac_shown(void)
 		midi(0x85, note, 0);
 		dac_shown_follow(400);
 	}
-	// Stage 37 (architect): a steal stops the old sample and starts the new one through the driver's
-	// command bits, and its busy bit is clear for a millisecond or two; sampled once a millisecond, that
-	// window shows on some layouts only. The voice never goes free for the player, so a free stretch of
-	// the driver's trace shorter than a ROM frame between two busy ones counts as busy. The copy's trace
-	// stays as it is: a short gap there would be the copy's defect.
-	for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-		for (int t = 1; t < shown_ms; t++) {
-			if ((shown_rom[t - 1] >> v & 1) && !(shown_rom[t] >> v & 1)) {
-				int end = t;
-				while (end < shown_ms && !(shown_rom[end] >> v & 1)) {
-					end++;
-				}
-				if (end < shown_ms && end - t < DAC_BLOCK_MS) {
-					for (int u = t; u < end; u++) {
-						shown_rom[u] |= (uint8_t)(1 << v);
-					}
-				}
-				t = end;
-			}
-		}
-	}
-	// Every change of the copy, voice by voice, found again in the driver and how much later.
-	int delays[256], edges = 0, missing = 0;
-	for (int t = 1; t < shown_ms; t++) {
-		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-			const int was = shown_copy[t - 1] >> v & 1, now = shown_copy[t] >> v & 1;
-			if (was == now) {
-				continue;
-			}
-			// The copy reckons a sample's end from its blocks, the driver ends it on its block: up to
-			// a block either way (the stage's definition: within a block of PCM4).
-			int found = INT32_MIN;
-			for (int u = t - DAC_BLOCK_MS > 1 ? t - DAC_BLOCK_MS : 1; u < t + 200 && u < shown_ms && found == INT32_MIN; u++) {
-				found = (shown_rom[u - 1] >> v & 1) == was && (shown_rom[u] >> v & 1) == now ? u - t : INT32_MIN;
-			}
-			if (found == INT32_MIN) {
-				if (missing < 6) {
-					printf("    the copy's voice %d %s at %d ms: not in the driver\n", v + 1, now ? "starts" : "ends", t);
-				}
-				missing++;
-			} else if (edges < 256) {
-				delays[edges++] = found;
-			}
-		}
-	}
-	// And no change of the driver that the copy didn't make before it.
-	int unseen = 0;
-	for (int t = 1; t < shown_ms; t++) {
-		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-			const int was = shown_rom[t - 1] >> v & 1, now = shown_rom[t] >> v & 1;
-			if (was == now) {
-				continue;
-			}
-			bool made = false;
-			for (int u = t + DAC_BLOCK_MS < shown_ms - 1 ? t + DAC_BLOCK_MS : shown_ms - 1; u > t - 200 && u > 0 && !made; u--) {
-				made = (shown_copy[u - 1] >> v & 1) == was && (shown_copy[u] >> v & 1) == now;
-			}
-			if (!made && unseen < 6) {
-				printf("    the driver's voice %d %s at %d ms: not in the copy\n", v + 1, now ? "starts" : "ends", t);
-			}
-			unseen += !made;
-		}
-	}
-	missing += unseen;
-	int sorted[256];
-	memcpy(sorted, delays, sizeof(int) * (size_t)edges);
-	qsort(sorted, (size_t)edges, sizeof(int), compare_ints);
-	const int median = edges ? sorted[edges / 2] : 0;
-	int outliers = 0;
-	for (int i = 0; i < edges; i++) {
-		outliers += abs(delays[i] - median) > 34;
-	}
+	int edges = 0, outliers = 0, low = 0, high = 0, median = 0;
+	const int missing = dac_shown_judge(shown_rom, true, &edges, &outliers, &low, &high, &median);
 	printf("    %d changes of the copy: %d missing in the driver, delays %d-%d ms around %d, %d more than 34 ms off; roll %d voice(s) shown, %d in the driver; five keys gave %d others\n",
-		edges + missing, missing, edges ? sorted[0] : 0, edges ? sorted[edges - 1] : 0, median, outliers, roll_copy, roll_rom, five);
+		edges + missing, missing, low, high, median, outliers, roll_copy, roll_rom, five);
 	check(edges >= 20 && missing == 0 && outliers == 0, "the window's DAC voices change as the driver's own, voice by voice, one delay within two ROM frames");
+	// Stage 66: the judge still finds a real pause: the driver's trace with 3 ROM frames (50 ms) free in
+	// the middle of a voice that sounds 150 ms or more in both traces.
+	static uint8_t paused[DAC_SHOWN_MS];
+	memcpy(paused, shown_rom, sizeof(paused));
+	int at = -1;
+	for (int t = 1, run = 0; t < shown_ms && at < 0; t++) {
+		run = (shown_copy[t] & 1) && (shown_rom[t] & 1) ? run + 1 : 0;
+		at = run >= 150 ? t - 100 : -1;
+	}
+	int paused_missing = 0;
+	if (at > 0) {
+		for (int t = at; t < at + 50; t++) {
+			paused[t] &= (uint8_t)~1;
+		}
+		int e, o, l, h, m;
+		paused_missing = dac_shown_judge(paused, false, &e, &o, &l, &h, &m);
+	}
+	printf("    a 50 ms pause of voice 1 at %d ms in the driver's trace: %d changes missing\n", at, paused_missing);
+	check(at > 0 && paused_missing >= 2, "the DAC voices' judge finds a pause of three ROM frames in the driver (stage 66)");
 	check(roll_copy == 1 && roll_rom == 1 && five == 4 && out, "a roll on one key keeps one voice, a fifth key takes the oldest's, a one-shot plays on released");
 	midi(0xB5, 123, 0);
 	set_global(GLOBAL_DAC, 0);
@@ -7618,6 +7653,34 @@ static int ribbon_hits(int ch)
 	return ribbon_count(ch, UI_T_RIBBON + 1, UI_T_RIBBON + 256) + ribbon_count(ch, UI_T_RIBBON_HOLD + 1, UI_T_RIBBON_HOLD + 256);
 }
 
+// Stage 64 (D103): -1 while channel ch's dot (sprite ch) is hidden, 0 when its 2x2 square touches a set
+// point of the curve's tiles (1020 + 12ch, c33-38 on rows R-1 and R), 1 when it doesn't.
+static int dot_off_curve(int ch)
+{
+	const int y = mdmi_engine_test_vdp(engine, 0, 0xF400 + 8 * ch) & 0x3FF;
+	if (y == 0) {
+		return -1;
+	}
+	const int dx = (mdmi_engine_test_vdp(engine, 0, 0xF406 + 8 * ch) & 0x1FF) - 128 - 33 * 8;
+	const int dy = y - 128 - (SCREEN_ROW(ch) - 1) * 8;
+	for (int py = dy; py <= dy + 1; py++) {
+		for (int px = dx; px <= dx + 1; px++) {
+			if (px < 0 || px >= 48 || py < 0 || py >= 16) {
+				continue;
+			}
+			const int tile = screen_tile(33 + px / 8, SCREEN_ROW(ch) - 1 + py / 8);
+			if (tile < 1020 + 12 * ch || tile >= 1020 + 12 * ch + 12) {
+				continue;
+			}
+			const uint16_t word = mdmi_engine_test_vdp(engine, 0, (uint32_t)tile * 32 + (uint32_t)(py & 7) * 4 + (uint32_t)((px & 7) >> 2) * 2);
+			if (word >> (12 - 4 * (px & 3)) & 0xF) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
 static void test_screen_ribbon(void)
 {
 	printf("    the ribbon, the note flash and the noise\n");
@@ -7739,16 +7802,6 @@ static void test_screen_ribbon(void)
 	printf("      dot: Y %d before, %d with the note at X %d then %d, %d after the release; %d curve cells\n", dot_hidden_before, dot_y, dot_x0, dot_x1, dot_hidden_after, curve_cells);
 	check(dot_hidden_before == 0 && dot_y >= 128 && dot_x1 > dot_x0 && dot_hidden_after == 0 && curve_cells >= 6,
 		"screen: an FM note's dot comes with it, runs along its curve and is hidden after the release");
-	// A Note Off starts the release where the dot is: no jump in height (art-director, 24a3).
-	midi(0x90, 60, 100);
-	rom_frames(4);
-	const int held_y = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
-	midi(0x80, 60, 0);
-	rom_frames(2);
-	const int released_y = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
-	render(900);
-	printf("      dot at the Note Off: Y %d held, %d two frames into the release\n", held_y, released_y);
-	check(held_y >= 128 && released_y >= held_y && released_y <= held_y + 3, "screen: the release starts where the dot is, without a jump");
 
 	// 24a3: the dots hide while the CC 83 view is on and come back after it.
 	midi(0x90, 60, 100);
@@ -7927,6 +7980,68 @@ static void test_screen_vdp_whole(void)
 	check(vint_words <= 40 && vint_lines <= 10 && outside == 0, "screen: the VInt writes at most 40 words in at most 10 lines, all in VBlank (D67)");
 	// D67: 120, or 170 where the time-bounded slice can't make 120 (it measured 145).
 	checkf(rom_stat(ROM_UI_STAT_CURVE_LAG_MAX) <= 170, "screen: the curves and bars are rebuilt within %u frames, at most 170 (N, D67)", rom_stat(ROM_UI_STAT_CURVE_LAG_MAX));
+}
+
+// Stage 64 (D103), after the last test: its thousand frames would move the ROM's frame phase under the
+// screen's judges (as stage 56's show number did).
+static void test_dot_curve(void)
+{
+	printf("    the FM dot on its curve (stage 64)\n");
+	mdmi_engine_test_ram_write(engine, ROM_UI_TEST_OFF, 0);
+	// The tests before leave channel 1 with their own voices: three of the ROM's programs, set here.
+	// Stage 64 (D103): the dot rides its curve in every frame: notes let go in the attack, the decay, the
+	// held part and after it, and a curve changed under a held note (CC 58, operator 4's SL).
+	static const int PROGRAMS[3] = {0, 18, 33};
+	static const int HOLD[6] = {1, 3, 8, 20, 50, 120};
+	int shown = 0, off = 0, worst_program = -1, worst_hold = -1, worst_x = 0, worst_y = 0;
+	int cc_before[3], cc_after[3], cc_shown[3];
+	for (int k = 0; k < 3; k++) {
+		midi(0xC0, (uint8_t)PROGRAMS[k], 0);
+		render(900);
+		cc_before[k] = cc_after[k] = -1;
+		cc_shown[k] = 0;
+		for (int n = 0; n < 7; n++) {
+			midi(0x90, 60, 100);
+			const int hold = n < 6 ? HOLD[n] : 150;
+			for (int f = 0; f < hold + 300; f++) {
+				if (f == hold) {
+					midi(0x80, 60, 0);
+				}
+				if (n == 6 && f == 100) {
+					cc_before[k] = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
+					midi(0xB0, 58, 100);
+				}
+				rom_frames(1);
+				const int at = dot_off_curve(0);
+				shown += at >= 0;
+				if (n == 6 && f > 100 && f < hold && at >= 0) {
+					cc_shown[k]++;
+					cc_after[k] = mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF;
+				}
+				if (at > 0) {
+					off++;
+					worst_program = PROGRAMS[k];
+					worst_hold = hold;
+					worst_x = (mdmi_engine_test_vdp(engine, 0, 0xF406) & 0x1FF) - 128 - 33 * 8;
+					worst_y = (mdmi_engine_test_vdp(engine, 0, 0xF400) & 0x3FF) - 128 - (SCREEN_ROW(0) - 1) * 8;
+				}
+				if (f > hold && at < 0) {
+					break;
+				}
+			}
+			render(300);
+		}
+		printf("      program %d: dot Y %d held before CC 58, %d after it (%d frames shown after the CC)\n", PROGRAMS[k], cc_before[k], cc_after[k], cc_shown[k]);
+	}
+	midi(0xC0, 0, 0);
+	render(300);
+	printf("      dot on its curve: %d frames shown, %d off it (last: program %d, note held %d frames, dot at %d, %d)\n", shown, off, worst_program, worst_hold, worst_x, worst_y);
+	check(shown > 900 && off == 0, "screen: the FM dot touches its curve in every frame of the attack, decay, held part and release, three programs");
+	bool moved = true;
+	for (int k = 0; k < 3; k++) {
+		moved = moved && cc_before[k] >= 128 && cc_after[k] >= 128 && cc_after[k] != cc_before[k] && cc_shown[k] > 10;
+	}
+	check(moved, "screen: CC 58 under a held note moves the dot with its new curve, and the dot shows on it");
 }
 
 static void test_screen(void)
@@ -8763,6 +8878,7 @@ int main(int argc, char **argv)
 	if (argc == 3 && !strcmp(argv[2], "--screen")) {
 		// Stage 24a: the screen's test alone, while its timing is worked on.
 		test_screen();
+		test_dot_curve();
 		printf("%s: %d failed\n", failures ? "FAILED" : "PASSED", failures);
 		return failures;
 	}
@@ -8864,6 +8980,9 @@ int main(int argc, char **argv)
 	// Stage 62 after the last: its blocks come after every judge and every test of history.
 	test_reset();
 	test_pitch_edges();
+	// Stage 64 after the last, for the same reason.
+	test_reset();
+	test_dot_curve();
 	const float wait_last = mdmi_engine_test_take_owner_wait(engine);
 	const float wait_no_restart = wait_last > owner_wait_max ? wait_last : owner_wait_max;
 	mdmi_engine_stats stats = mdmi_engine_get_stats(engine);

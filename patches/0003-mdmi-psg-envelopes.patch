@@ -3035,10 +3035,10 @@ index 222a443..28df429 100644
  void synth_enable_dac(bool enable);
 +void synth_restore_chip(void);
 diff --git a/src/ui.c b/src/ui.c
-index 66cd230..1c49c24 100644
+index 66cd230..10547a8 100644
 --- a/src/ui.c
 +++ b/src/ui.c
-@@ -2,552 +2,2641 @@
+@@ -2,552 +2,2674 @@
  #include "comm/comm.h"
  #include "comm/comm_everdrive.h"
  #include "comm/comm_everdrive_pro.h"
@@ -3532,6 +3532,13 @@ index 66cd230..1c49c24 100644
 +static u16 rightMoving;
 +static u16 dotShown[6];
 +static u8 dotsRefresh;
++// Stage 64: the key draw_dots gives a hidden dot (Y 0, X 128); 0xFFFF until it first looks (hidden too).
++// A curve is not redrawn while its dot is on the screen: the dot's hide reaches the sprite table only at
++// the next VBlank, and a curve rebuilt meanwhile left the dot a frame beside nothing.
++static inline bool dot_on_screen(u8 ch)
++{
++    return dotShown[ch] != 128 && dotShown[ch] != 0xFFFF;
++}
 +// The ribbon's own hits: a channel's, or in Ch3 Special channel 3's operators too.
 +static u16 ribbonHitMask;
 +static u8 operatorHitsSeen[3];
@@ -3981,10 +3988,20 @@ index 66cd230..1c49c24 100644
  {
 -    draw_text("MDMI", 0, 0);
 -    draw_text(BUILD, 5, 0);
+-
+-    VDP_loadTileSet(&ts_borders, TILE_BORDERS_INDEX, DMA);
 +    return envelope_held(env, t);
 +}
  
--    VDP_loadTileSet(&ts_borders, TILE_BORDERS_INDEX, DMA);
+-    set_tile(TILE_BORDERS_LINE_START_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y);
+-    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 1);
+-    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 2);
+-    VDP_drawImageEx(BG_A, &img_device_fm,
+-        TILE_ATTR_FULL(PAL3, 0, FALSE, FALSE, TILE_DEVICE_FM_INDEX), DEVICE_X, FM_DEVICE_Y + 3,
+-        FALSE, FALSE);
+-    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 8);
+-    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 9);
+-    set_tile(TILE_BORDERS_LINE_END_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 10);
 +// A voice's attenuation now by an envelope, 1023 when silent or never played.
 +static u16 envelope_now(u8 voice, const UiEnvelope* env)
 +{
@@ -3998,22 +4015,6 @@ index 66cd230..1c49c24 100644
 +    return down >= 1023 ? 1023 : down;
 +}
  
--    set_tile(TILE_BORDERS_LINE_START_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y);
--    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 1);
--    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 2);
--    VDP_drawImageEx(BG_A, &img_device_fm,
--        TILE_ATTR_FULL(PAL3, 0, FALSE, FALSE, TILE_DEVICE_FM_INDEX), DEVICE_X, FM_DEVICE_Y + 3,
--        FALSE, FALSE);
--    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 8);
--    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 9);
--    set_tile(TILE_BORDERS_LINE_END_INDEX, PAL3, DEVICE_X, FM_DEVICE_Y + 10);
-+static void curve_shape(u8 ch);
-+static void dot_start(u8 ch, u8 seg);
-+static void dot_release(u8 ch);
-+static void follow_dots(u16 delta);
-+static u16 dot_attenuation(u8 ch);
-+static void draw_dots(void);
- 
 -    set_tile(TILE_BORDERS_LINE_START_INDEX, PAL3, DEVICE_X, PSG_DEVICE_Y + 1);
 -    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, PSG_DEVICE_Y + 2);
 -    VDP_drawImageEx(BG_A, &img_device_psg,
@@ -4021,6 +4022,14 @@ index 66cd230..1c49c24 100644
 -        FALSE, FALSE);
 -    set_tile(TILE_BORDERS_LINE_INDEX, PAL3, DEVICE_X, PSG_DEVICE_Y + 6);
 -    set_tile(TILE_BORDERS_LINE_END_INDEX, PAL3, DEVICE_X, PSG_DEVICE_Y + 7);
++static void curve_shape(u8 ch);
++static void dot_start(u8 ch, u8 seg);
++static void dot_release(u8 ch);
++static void dot_reseat(u8 ch);
++static void follow_dots(u16 delta);
++static u16 dot_attenuation(u8 ch);
++static void draw_dots(void);
++
 +// One operator every other frame: a change of its five numbers (a program, a CC, SysEx 0A) builds it
 +// again.
 +static void follow_envelopes(void)
@@ -4214,7 +4223,14 @@ index 66cd230..1c49c24 100644
 +    }
 +#endif
 +}
-+
+ 
+-    for (u8 devChan = 0; devChan < 10; devChan++) {
+-        u8 midiCh = midiChans[devChan];
+-        const char* text;
+-        if (midiCh == UNASSIGNED_MIDI_CHANNEL) {
+-            text = MIDI_CH_UNASSIGNED_TEXT;
+-        } else {
+-            text = MIDI_CH_TEXT[midiChans[devChan]];
 +// A 16-stripe bar over 4 cells; coloured ones are green, green, yellow, red.
 +static bool bar_cells(u8 x, u8 y, u8 pal, u16 base, bool coloured, u8 lit, u8 top)
 +{
@@ -4231,14 +4247,7 @@ index 66cd230..1c49c24 100644
 +    }
 +    return all;
 +}
- 
--    for (u8 devChan = 0; devChan < 10; devChan++) {
--        u8 midiCh = midiChans[devChan];
--        const char* text;
--        if (midiCh == UNASSIGNED_MIDI_CHANNEL) {
--            text = MIDI_CH_UNASSIGNED_TEXT;
--        } else {
--            text = MIDI_CH_TEXT[midiChans[devChan]];
++
 +// Channel 3's operators in Ch3 Special: a square each, filled 0-4 by its own operator's envelope
 +// (24a3, the owner's remark). In OPS operator 4 follows channel 3's counters and operators 1-3 their
 +// channels 10-12; otherwise all four follow channel 3's, each by its own envelope. Free once silent.
@@ -4486,14 +4495,14 @@ index 66cd230..1c49c24 100644
 +            *(volatile u16*)VDP_DATA_PORT = queueValue[Q_DOT_X(dot)];
 +            n += 4;
 +        }
-     }
++    }
 +    // Parked inside the unused 0xF680-0xFFFF (after the sprite table): the rest of a tile that a VInt
 +    // interrupted (16 words, 32 bytes) lands there, not past 0xFFFF in tile 0 (reviewer, 24a3).
 +    *(volatile u32*)VDP_CTRL_PORT = VRAM_WRITE(PARK);
 +    // Still VBlank at the end: a VInt long enough to reach the picture would show here.
 +    if (!(*(volatile u16*)VDP_CTRL_PORT & 8)) {
 +        ui_stat_vdp_outside += n;
-+    }
+     }
 +    // The NTSC counter goes back from 0xEA to 0xE5 once in VBlank: a VInt across it gains 6.
 +    const u8 to = *(volatile u8*)0xC00008;
 +    const u8 lines = to >= from ? to - from : to + 6 - from;
@@ -4505,35 +4514,35 @@ index 66cd230..1c49c24 100644
 +    }
 +    ui_stat_vint_lines_count[lines > 11 ? 11 : lines]++;
 +}
++
++// Live note cells (W2): white on the hit, over ~1/3 s to the chip's colour, dim after the release ---
  
 -    VDP_clearTextArea(9, MAX_EFFECTIVE_Y + 1, 7, 1);
 -    VDP_drawImageEx(BG_A, MODES_IMAGES[index],
 -        TILE_ATTR_FULL(PAL0, 0, FALSE, FALSE, TILE_IMAGES_INDEX), 9, MAX_EFFECTIVE_Y + 1, FALSE,
 -        FALSE);
-+// Live note cells (W2): white on the hit, over ~1/3 s to the chip's colour, dim after the release ---
-+
 +// A channel's live cell: its queue slot is its place in NOTE_PAL and NOTE_COPY order. The masks are
 +// walked channel by channel: __builtin_ctz is a slow libgcc call on the 68000.
 +static u8 sinceHit[CHANS], sinceRelease[CHANS];
 +static u16 liveShown[CHANS];
 +#define LIVE_UNKNOWN 0xFFFF
-+
+ 
+-    if (commInited) {
+-        VDP_clearTextArea(COMM_EXTRA_X, MAX_EFFECTIVE_Y + 1, 5, 1);
 +static u8 live_chip(u8 ch)
 +{
 +    return ch >= FM_CHANS ? 1 : ch == CH3_CHAN && specialOn ? 2 : 0;
 +}
- 
--    if (commInited) {
--        VDP_clearTextArea(COMM_EXTRA_X, MAX_EFFECTIVE_Y + 1, 5, 1);
++
 +static u16 live_colour(u8 ch, bool on)
 +{
 +    const u8 chip = live_chip(ch);
 +    if (sinceHit[ch] < UI_FLASH_FRAMES) {
 +        return UI_FLASH[chip][on ? 0 : 1][sinceHit[ch]];
-+    }
+     }
 +    if (on) {
 +        return UI_LIVE_HELD[chip];
-     }
++    }
 +    return sinceRelease[ch] < UI_RELEASE_FRAMES ? UI_RELEASE[chip][sinceRelease[ch]] : UI_LIVE_DIM[chip];
  }
  
@@ -4599,7 +4608,12 @@ index 66cd230..1c49c24 100644
 +        live_work(delta);
 +    }
 +}
-+
+ 
+-    s16 led_level = percent == 0 ? 0 : (percent / (100 / LED_TILE_COUNT)) + 1;
+-    for (u16 i = 0; i < LED_TILE_COUNT; i++) {
+-        u16 tile_index = TILE_LED_INDEX + i + LED_TILE_OFF_OFFSET;
+-        if (i < led_level) {
+-            tile_index -= LED_TILE_OFF_OFFSET;
 +// The noise's texture (W19): 4 cells of PAL3 cycle, brightness by the loudness -------------------
 +
 +static u16 noiseKey = NOT_DRAWN;
@@ -4607,12 +4621,7 @@ index 66cd230..1c49c24 100644
 +
 +// Silent and no key on channel 10: the chip is looked at every 8th frame only.
 +static bool noiseResting;
- 
--    s16 led_level = percent == 0 ? 0 : (percent / (100 / LED_TILE_COUNT)) + 1;
--    for (u16 i = 0; i < LED_TILE_COUNT; i++) {
--        u16 tile_index = TILE_LED_INDEX + i + LED_TILE_OFF_OFFSET;
--        if (i < led_level) {
--            tile_index -= LED_TILE_OFF_OFFSET;
++
 +static void __attribute__((noinline)) noise_colours(void)
 +{
 +    const u8 loud = 15 - (midi_psg_attenuation(NOISE_CHAN - FM_CHANS) & 15);
@@ -4639,15 +4648,14 @@ index 66cd230..1c49c24 100644
 -        print_load_text(percent);
 +    if (key == noiseKey) {
 +        return;
-+    }
+     }
+-    comm_reset_counts();
 +    noiseKey = key;
 +    for (u8 k = 0; k < 4; k++) {
 +        queue(Q_NOISE + k, colours[k]);
-     }
--    comm_reset_counts();
- }
- 
--static void init_routing_mode_tiles(void)
++    }
++}
++
 +static inline __attribute__((always_inline)) void follow_noise(void)
 +{
 +    noiseResting = !(heldMask & 1 << NOISE_CHAN) && (noiseKey >> 8) == 1 && (uiFrame & 7);
@@ -4670,11 +4678,7 @@ index 66cd230..1c49c24 100644
 +}
 +
 +static inline __attribute__((always_inline)) void draw_noise(void)
- {
--    set_tile(TILE_ROUTING_INDEX, PAL0, ROUTING_X, ROUTING_Y);
--    set_tile(TILE_ROUTING_INDEX + 1, PAL0, ROUTING_X + 1, ROUTING_Y);
--    set_tile(TILE_ROUTING_INDEX + 2, PAL0, ROUTING_X, ROUTING_Y + 1);
--    set_tile(TILE_ROUTING_INDEX + 3, PAL0, ROUTING_X + 1, ROUTING_Y + 1);
++{
 +    if (!noiseResting || noiseDrawn == NOT_DRAWN) {
 +        noise_texture();
 +    }
@@ -4708,12 +4712,17 @@ index 66cd230..1c49c24 100644
 +        return PAL1;
 +    }
 +    return ch == DAC_CHAN && dacOn ? PAL2 : ch == CH3_CHAN && specialOn ? PAL3 : PAL0;
-+}
-+
+ }
+ 
+-static void init_routing_mode_tiles(void)
 +// Stage 31 (rom-screen.md 13): the owner's hue k of a row, as its number (W8): 1-3 by the MIDI channel on
 +// FM and PSG rows, 0 for k = 0, no owner, the DAC and channel 3 in Ch3 Special (their chip's sets).
 +static u8 ribbon_hue(u8 ch)
-+{
+ {
+-    set_tile(TILE_ROUTING_INDEX, PAL0, ROUTING_X, ROUTING_Y);
+-    set_tile(TILE_ROUTING_INDEX + 1, PAL0, ROUTING_X + 1, ROUTING_Y);
+-    set_tile(TILE_ROUTING_INDEX + 2, PAL0, ROUTING_X, ROUTING_Y + 1);
+-    set_tile(TILE_ROUTING_INDEX + 3, PAL0, ROUTING_X + 1, ROUTING_Y + 1);
 +    if ((ch == DAC_CHAN && dacOn) || (ch == CH3_CHAN && specialOn)) {
 +        return 0;
 +    }
@@ -4746,11 +4755,11 @@ index 66cd230..1c49c24 100644
 -        lastDynamicModeStatus = enabled;
 +    if (ribbonShadow[ch][col] == attr) {
 +        return TRUE;
-     }
++    }
 +    if (words >= WORD_CEILING && ceilingOn) {
 +        leftover = TRUE;
 +        return FALSE;
-+    }
+     }
 +    const u16 offset = ((u16)(ROW(ch) + 1) << 6) + col;
 +    vdp_write(((u32)(u16)(PLANE_B_CTRL + (offset << 1)) << 16) | 3, attr);
 +    ribbonShadow[ch][col] = attr;
@@ -4926,6 +4935,8 @@ index 66cd230..1c49c24 100644
 +    c->written = 0;
 +    curveDirty |= 1 << ch;
 +    rightMoving |= 1 << ch;
++    dotsRefresh |= 1 << ch;
++    dot_reseat(ch);
 +}
 +
 +// A curve into curveRows: each segment by steps along x (no division), the rows between neighbours
@@ -5152,7 +5163,7 @@ index 66cd230..1c49c24 100644
 +    }
 +    // A curve at a time: rastered once, then its tiles.
 +    for (u8 ch = 0; ch < FM_CHANS; ch++) {
-+        if (!(curveDirty & 1 << ch)) {
++        if (!(curveDirty & 1 << ch) || dot_on_screen(ch)) {
 +            continue;
 +        }
 +        Curve* c = &curves[ch];
@@ -5271,8 +5282,10 @@ index 66cd230..1c49c24 100644
 +    }
 +}
 +
-+// The release starts where the dot is (art-director, 24a3): from there to silence at the curve's
-+// right end, in the release's frames scaled by the height left; the dot leaves the still curve.
++// The release goes along the curve's release segment (stage 64, D103; 24a3 went from where the dot
++// was, under the curve): a dot lower than the segment's start takes its point of the same height,
++// a higher one its start; then to silence at the curve's right end, in the release's frames scaled
++// by the height left.
 +static void dot_release(u8 ch)
 +{
 +    if (dotSeg[ch] == DOT_HIDDEN) {
@@ -5280,8 +5293,13 @@ index 66cd230..1c49c24 100644
 +    }
 +    const Curve* c = &curves[ch];
 +    const UiEnvelope* env = &envelopes[ch];
-+    const u8 x = dotX[ch] >> 8, y = dotY[ch] >> 8;
-+    const u8 span = CURVE_BOT - c->y[3], left = CURVE_BOT - y;
++    const u8 span = CURVE_BOT - c->y[3];
++    const u8 y = (dotY[ch] >> 8) > c->y[3] ? dotY[ch] >> 8 : c->y[3];
++    const u8 left = CURVE_BOT - y;
++    // x3 + (y - y3) (x4 - x3) / span, rounded, by a reciprocal (span at most 13, so no overflow).
++    const u8 x = span ? c->x[3] + ((mul16(mul16(y - c->y[3], c->x[4] - c->x[3]), UI_RECIP[span]) + 0x8000) >> 16) : c->x[4];
++    dotX[ch] = x << 8;
++    dotY[ch] = y << 8;
 +    u16 frames = env->release > 250 ? 250 : env->release;
 +    if (span && left < span) {
 +        frames = mul16(mul16(frames, left), UI_RECIP[span]) >> 16;
@@ -5294,6 +5312,17 @@ index 66cd230..1c49c24 100644
 +    dotLeft[ch] = frames;
 +    dotDX[ch] = dot_step(c->x[4] - x, frames);
 +    dotDY[ch] = dot_step(CURVE_BOT - y, frames);
++}
++
++// A curve that changed under a sounding note (a CC or a Program Change, stage 64): the dot goes on the
++// new curve, at its segment's start, or on the new release segment.
++static void dot_reseat(u8 ch)
++{
++    if (dotSeg[ch] < 3) {
++        dot_start(ch, dotSeg[ch]);
++    } else if (dotSeg[ch] == 3) {
++        dot_release(ch);
++    }
 +}
 +
 +// The envelope's part of the level (stage 29) from the dot's 8.8 height on its curve (24a3): its 13 rows
@@ -5427,6 +5456,11 @@ index 66cd230..1c49c24 100644
 +            // The top row empty; the DAC's table owns the row below.
 +            want = 0x8000;
 +        } else if (ch < FM_CHANS) {
++            if ((curveDirty & 1 << ch) && dot_on_screen(ch)) {
++                // Its dot hides this frame; the old curve stays until then (stage 64).
++                rightMoving |= 1 << ch;
++                continue;
++            }
 +            const bool ready = !(curveDirty & 1 << ch) && curves[ch].crossed;
 +            want = ready ? 0x4000 | (ch == CH3_CHAN && specialOn ? PAL3 : PAL0) << 8 : 0x2000;
 +        } else {
