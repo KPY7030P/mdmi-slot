@@ -1,14 +1,18 @@
 // Stages 36 and 64 (D81, D103): the ROM screen as on a TV, the model of docs/design/tv-look.md
 // (tools/test/check_tv.py holds it in numpy and checks this against it).
 //
-// Both looks give each window column a light h per channel (0..1, after the TV's gamma 2.5 against the
-// monitor's 2.2), then draw a ROM line as two window rows: the line itself, 1.10 h, and the gap under it,
-// lit by the beams of the line above and below: 1.10 (w(h) + w(h below)) / 2, w(h) = h (0.40 + 0.45 h).
-// TV: a clean signal; the beam spreads a quarter of a point into each neighbour, 0.2 0.6 0.2 over window
-// columns. AV: composite. Each H40 pixel is held for 16 subsamples; the colour subcarrier is 30 of them
-// (1.875 pixels) and has the same phase on every line and frame. s = Y + I sin p + Q cos p; the TV takes
-// luma as the mean over one cycle and demodulates the rest twice through 45-subsample means. Window
-// column 2x + k samples subsample 16x + 4 + 8k.
+// A signal, then one tube for both looks. The signal gives each window column a light h per channel
+// (0..1, after the TV's gamma 2.5 against the monitor's 2.2). TV: a clean RGB signal through a consumer
+// set's amplifier, 0.1 0.2 0.4 0.2 0.1 over window columns. AV: composite. Each H40 pixel is held for 16
+// subsamples; the colour subcarrier is 30 of them (1.875 pixels) and has the same phase on every line and
+// frame. s = Y + I sin p + Q cos p; the TV takes luma as the mean over one cycle and demodulates the rest
+// twice through 45-subsample means. Window column 2x + k samples subsample 16x + 4 + 8k.
+//
+// The tube: a halo of bright light, halo = mean of h^1.5 over 13 columns; b = min(1, h + 0.35 halo +
+// 0.12 (halo above + halo below)). A ROM line is two window rows: 1.10 b, and the gap under it lit by the
+// beams of this line and the next, 1.10 (w(b) + w(b below)) / 2, w(b) = b (0.40 + 0.45 b); the last gap
+// is black. Then the slot mask (window column c lights phosphor c % 3 fully, the others at 0.60, gain
+// 1.35) and the glass (black at 6/255, edges down to 0.80 in the corners).
 #include "tv.h"
 
 #include <math.h>
@@ -23,17 +27,22 @@
 #define N (TV_W * SUB)
 #define CYCLE 30
 #define CHROMA 45
+#define HALO 13
 #define GAMMA_STEPS 4096
-#define GAIN 1.10f
+
+typedef float light_row[COLS][3];
 
 struct tv_cache {
 	int look;
 	int height;
 	bool valid[TV_H_MAX];
 	uint32_t source[TV_H_MAX][TV_W];
-	// Per line: the line's window row, and the light its beam gives the gaps above and below it.
-	uint32_t line[TV_H_MAX][COLS];
-	uint32_t gap[TV_H_MAX][COLS];
+	// Per line: the signal's light and its halo, then the two window rows drawn from them and from the
+	// neighbours' halos (valid while none of lines y - 1 .. y + 2 changed).
+	light_row light[TV_H_MAX];
+	light_row halo[TV_H_MAX];
+	bool rows_valid[TV_H_MAX];
+	uint32_t rows[TV_H_MAX][2][COLS];
 };
 
 tv_cache *tv_cache_new(void)
@@ -49,6 +58,7 @@ void tv_cache_free(tv_cache *cache)
 static float gamma_table[GAMMA_STEPS + 1];
 static float gamma_byte[256];
 static float sin2[CYCLE], cos2[CYCLE];
+static float mask[COLS][3];
 static bool tables_made;
 
 static void make_tables(void)
@@ -63,6 +73,11 @@ static void make_tables(void)
 		const double p = 2 * 3.14159265358979323846 * i / CYCLE;
 		sin2[i] = (float)(2 * sin(p));
 		cos2[i] = (float)(2 * cos(p));
+	}
+	for (int c = 0; c < COLS; c++) {
+		for (int ch = 0; ch < 3; ch++) {
+			mask[c][ch] = (c % 3 == ch ? 1.0f : 0.60f) * 1.35f;
+		}
 	}
 	tables_made = true;
 }
@@ -102,13 +117,7 @@ static void box_all(const float *a, int n, float *out, double *prefix)
 	}
 }
 
-static uint32_t channel_byte(float v)
-{
-	v = v < 0 ? 0 : v > 1 ? 1 : v;
-	return (uint32_t)(v * 255 + 0.5f);
-}
-
-// AV: the light of each window column, h[column][channel].
+// AV: the light of each window column.
 static void composite_light(const uint32_t *source, float (*h)[3])
 {
 	static float s[N], y[N], ci[N], cq[N], i1[N], q1[N];
@@ -144,46 +153,98 @@ static void composite_light(const uint32_t *source, float (*h)[3])
 	}
 }
 
-// TV: each point held for two window columns, the beam 0.2 0.6 0.2 over columns, edges repeated.
-static void clean_light(const uint32_t *source, float (*h)[3])
+// TV: each point held for two window columns, the amplifier 0.1 0.2 0.4 0.2 0.1, edges repeated.
+// `held` gets the light before the amplifier (the halo's source).
+static void clean_light(const uint32_t *source, float (*h)[3], float (*held)[3])
 {
+	static const float K[5] = {0.1f, 0.2f, 0.4f, 0.2f, 0.1f};
 	for (int col = 0; col < COLS; col++) {
-		const int left = col > 0 ? col - 1 : 0, right = col < COLS - 1 ? col + 1 : COLS - 1;
-		const uint32_t a = source[left / 2], p = source[col / 2], b = source[right / 2];
+		const uint32_t p = source[col / 2];
 		for (int ch = 0; ch < 3; ch++) {
-			const int shift = 16 - 8 * ch;
-			h[col][ch] = 0.2f * gamma_byte[a >> shift & 0xFF] + 0.6f * gamma_byte[p >> shift & 0xFF] + 0.2f * gamma_byte[b >> shift & 0xFF];
+			held[col][ch] = gamma_byte[p >> (16 - 8 * ch) & 0xFF];
+		}
+	}
+	for (int col = 0; col < COLS; col++) {
+		for (int ch = 0; ch < 3; ch++) {
+			float v = 0;
+			for (int k = 0; k < 5; k++) {
+				int at = col + k - 2;
+				at = at < 0 ? 0 : at >= COLS ? COLS - 1 : at;
+				v += K[k] * held[at][ch];
+			}
+			h[col][ch] = v;
 		}
 	}
 }
 
-static void tv_line(int look, const uint32_t *source, uint32_t *line, uint32_t *gap)
+// One line's light and halo from its source.
+static void signal_line(int look, const uint32_t *source, float (*light)[3], float (*halo)[3])
 {
-	static float h[COLS][3];
+	static float held[COLS][3];
 	if (look == TV_AV) {
-		composite_light(source, h);
+		composite_light(source, light);
+		memcpy(held, light, sizeof(held));
 	} else {
-		clean_light(source, h);
+		clean_light(source, light, held);
 	}
-	for (int col = 0; col < COLS; col++) {
-		uint32_t lit = 0, beam = 0;
-		for (int ch = 0; ch < 3; ch++) {
-			const float v = h[col][ch] < 0 ? 0 : h[col][ch] > 1 ? 1 : h[col][ch];
-			lit = lit << 8 | channel_byte(GAIN * v);
-			beam = beam << 8 | channel_byte(GAIN * v * (0.40f + 0.45f * v));
+	// The halo: a centred mean of 13 columns of held^1.5, edges repeated.
+	for (int ch = 0; ch < 3; ch++) {
+		static float p[COLS + HALO];
+		p[0] = 0;
+		for (int t = 0; t < COLS + HALO - 1; t++) {
+			int at = t - HALO / 2;
+			at = at < 0 ? 0 : at >= COLS ? COLS - 1 : at;
+			const float v = held[at][ch] < 0 ? 0 : held[at][ch];
+			p[t + 1] = p[t] + v * sqrtf(v);
 		}
-		line[col] = lit;
-		gap[col] = beam;
+		for (int col = 0; col < COLS; col++) {
+			halo[col][ch] = (p[col + HALO] - p[col]) / HALO;
+		}
 	}
 }
 
-// The gap under a line: the mean of its beam and the next line's, by channel, rounded up.
-static void gap_row(const uint32_t *upper, const uint32_t *lower, uint32_t *out)
+static uint32_t channel_byte(float v)
 {
+	v = v < 0 ? 0 : v > 1 ? 1 : v;
+	return (uint32_t)(v * 255 + 0.5f);
+}
+
+static float beam_of(float b)
+{
+	return b * (0.40f + 0.45f * b);
+}
+
+// b of line y at column col, channel ch: its light and the halos of it and its neighbours.
+static float lit(const light_row *light, const light_row *halo, int height, int y, int col, int ch)
+{
+	float v = light[y][col][ch] + 0.35f * halo[y][col][ch];
+	v += 0.12f * ((y > 0 ? halo[y - 1][col][ch] : 0) + (y < height - 1 ? halo[y + 1][col][ch] : 0));
+	v = v < 0 ? 0 : v;
+	return v > 1 ? 1 : v;
+}
+
+// Line y's two window rows (rows 2y and 2y + 1 of 2 * height).
+static void tube_rows(const light_row *light, const light_row *halo, int height, int y, uint32_t *bright, uint32_t *gap)
+{
+	const float span_y = (float)(2 * height - 1);
+	const float yy0 = 2.0f * (float)(2 * y) / span_y - 1, yy1 = 2.0f * (float)(2 * y + 1) / span_y - 1;
+	const float vy0 = 1 - 0.12f * yy0 * yy0, vy1 = 1 - 0.12f * yy1 * yy1;
 	for (int col = 0; col < COLS; col++) {
-		const uint32_t a = upper[col], b = lower ? lower[col] : 0;
-		const uint32_t even = (a & 0xFF00FF) + (b & 0xFF00FF) + 0x010001, odd = (a & 0x00FF00) + (b & 0x00FF00) + 0x000100;
-		out[col] = (even >> 1 & 0xFF00FF) | (odd >> 1 & 0x00FF00);
+		const float xx = 2.0f * (float)col / (COLS - 1) - 1, vx = 1 - 0.08f * xx * xx;
+		uint32_t hi = 0, lo = 0;
+		for (int ch = 0; ch < 3; ch++) {
+			const float b = lit(light, halo, height, y, col, ch);
+			float row = 1.10f * b;
+			float under = y < height - 1 ? 1.10f * (beam_of(b) + beam_of(lit(light, halo, height, y + 1, col, ch))) / 2 : 0;
+			row = (row > 1 ? 1 : row) * mask[col][ch];
+			under = (under > 1 ? 1 : under) * mask[col][ch];
+			row = row > 1 ? 1 : row;
+			under = under > 1 ? 1 : under;
+			hi = hi << 8 | channel_byte((6.0f / 255 + (1 - 6.0f / 255) * row) * vx * vy0);
+			lo = lo << 8 | channel_byte((6.0f / 255 + (1 - 6.0f / 255) * under) * vx * vy1);
+		}
+		bright[col] = hi;
+		gap[col] = lo;
 	}
 }
 
@@ -193,40 +254,46 @@ void tv_draw(tv_cache *cache, int look, const uint32_t *frame, int stride, int h
 		make_tables();
 	}
 	height = height > TV_H_MAX ? TV_H_MAX : height;
-	if (cache && (cache->look != look || cache->height != height)) {
-		memset(cache->valid, 0, sizeof(cache->valid));
-		cache->look = look;
-		cache->height = height;
+	tv_cache *c = cache;
+	if (!c) {
+		c = tv_cache_new();
+		if (!c) {
+			return;
+		}
 	}
-	// Without a cache, two lines of rows, the one drawn and the one under it.
-	static uint32_t lines[2][COLS], gaps[2][COLS];
+	if (c->look != look || c->height != height) {
+		memset(c->valid, 0, sizeof(c->valid));
+		memset(c->rows_valid, 0, sizeof(c->rows_valid));
+		c->look = look;
+		c->height = height;
+	}
 	static uint32_t source[TV_W];
-	uint32_t *line_of[2] = {NULL, NULL}, *gap_of[2] = {NULL, NULL};
-	for (int y = 0; y <= height; y++) {
-		// Line y is worked out (or taken from the cache); line y - 1 is drawn once its lower neighbour is known.
-		if (y < height) {
-			for (int x = 0; x < TV_W; x++) {
-				source[x] = frame[y * stride + x] & 0xFFFFFF;
-			}
-			uint32_t *line = lines[y & 1], *gap = gaps[y & 1];
-			if (cache) {
-				line = cache->line[y];
-				gap = cache->gap[y];
-			}
-			if (!cache || !cache->valid[y] || memcmp(cache->source[y], source, sizeof(source))) {
-				tv_line(look, source, line, gap);
-				if (cache) {
-					memcpy(cache->source[y], source, sizeof(source));
-					cache->valid[y] = true;
-				}
-			}
-			line_of[y & 1] = line;
-			gap_of[y & 1] = gap;
+	bool changed[TV_H_MAX];
+	for (int y = 0; y < height; y++) {
+		for (int x = 0; x < TV_W; x++) {
+			source[x] = frame[y * stride + x] & 0xFFFFFF;
 		}
-		if (y > 0) {
-			const int above = (y - 1) & 1;
-			memcpy(out + (2 * (y - 1)) * out_stride, line_of[above], sizeof(lines[0]));
-			gap_row(gap_of[above], y < height ? gap_of[y & 1] : NULL, out + (2 * (y - 1) + 1) * out_stride);
+		changed[y] = !c->valid[y] || memcmp(c->source[y], source, sizeof(source));
+		if (changed[y]) {
+			signal_line(look, source, c->light[y], c->halo[y]);
+			memcpy(c->source[y], source, sizeof(source));
+			c->valid[y] = true;
 		}
+	}
+	for (int y = 0; y < height; y++) {
+		// Rows of y take lines y - 1 .. y + 2 (b below takes the halo two lines down).
+		bool again = !c->rows_valid[y];
+		for (int k = y - 1; k <= y + 2 && !again; k++) {
+			again = k >= 0 && k < height && changed[k];
+		}
+		if (again) {
+			tube_rows((const light_row *)c->light, (const light_row *)c->halo, height, y, c->rows[y][0], c->rows[y][1]);
+			c->rows_valid[y] = true;
+		}
+		memcpy(out + (2 * y) * out_stride, c->rows[y][0], sizeof(c->rows[y][0]));
+		memcpy(out + (2 * y + 1) * out_stride, c->rows[y][1], sizeof(c->rows[y][1]));
+	}
+	if (!cache) {
+		tv_cache_free(c);
 	}
 }

@@ -42,32 +42,47 @@ def composite(rgb):
 GAIN = 1.10
 
 
-def crt2(h):
-    """h: the light of each window column (H x 2W x 3, after the TV's gamma). A line's row is 1.10 h; the
-    gap under it is lit by its beam and the next line's: 1.10 (w(h) + w(h below)) / 2, w = h (0.40 + 0.45 h),
-    black below the last line."""
-    h = np.clip(h, 0, 1)
-    beam = GAIN * h * (0.40 + 0.45 * h)
-    below = np.zeros_like(beam)
-    below[:-1] = beam[1:]
-    out = np.empty((H * 2, W * 2, 3))
-    out[0::2] = GAIN * h
-    out[1::2] = (beam + below) / 2
-    return np.clip(out, 0, 1)
+def cols(a, k):
+    """Weights k over window columns (axis 1), edges repeated."""
+    r = len(k) // 2
+    p = np.pad(a, ((0, 0), (r, r), (0, 0)), mode="edge")
+    return sum(k[i] * p[:, i:i + a.shape[1]] for i in range(len(k)))
 
 
-def light(rgb, kind):
+def signal(rgb, kind):
+    """The light of each window column after the TV's gamma, and the light the halo starts from."""
     if kind == "av":
         xs = ((np.arange(W * 2) + 0.5) * SUB / 2).astype(int)
-        return np.clip(composite(rgb)[:, xs, :], 0, 1) ** (2.5 / 2.2)
-    # TV: a clean signal, the beam 0.2 0.6 0.2 over window columns, edges repeated.
-    g = np.repeat(rgb ** (2.5 / 2.2), 2, axis=1)
-    p = np.pad(g, ((0, 0), (1, 1), (0, 0)), mode="edge")
-    return 0.2 * p[:, :-2] + 0.6 * p[:, 1:-1] + 0.2 * p[:, 2:]
+        h = np.clip(composite(rgb)[:, xs, :], 0, 1) ** (2.5 / 2.2)
+        return h, h
+    held = np.repeat(rgb ** (2.5 / 2.2), 2, axis=1)
+    return cols(held, [0.1, 0.2, 0.4, 0.2, 0.1]), held
+
+
+def tube(h, held):
+    """D103: halo, rows, slot mask, glass."""
+    halo = cols(np.clip(held, 0, None) ** 1.5, [1 / 13] * 13)
+    up = np.vstack([np.zeros_like(halo[:1]), halo[:-1]])
+    dn = np.vstack([halo[1:], np.zeros_like(halo[:1])])
+    b = np.clip(h + 0.35 * halo + 0.12 * (up + dn), 0, 1)
+    w = b * (0.40 + 0.45 * b)
+    below = np.vstack([w[1:], np.zeros_like(w[:1])])
+    gap = GAIN * (w + below) / 2
+    gap[-1] = 0
+    img = np.empty((H * 2, W * 2, 3))
+    img[0::2] = np.minimum(1, GAIN * b)
+    img[1::2] = np.minimum(1, gap)
+    mask = np.full((W * 2, 3), 0.60)
+    mask[np.arange(W * 2), np.arange(W * 2) % 3] = 1.0
+    img = np.minimum(1, img * mask[None] * 1.35)
+    yy = np.linspace(-1, 1, H * 2)[:, None]
+    xx = np.linspace(-1, 1, W * 2)[None, :]
+    vig = (1 - 0.08 * xx ** 2) * (1 - 0.12 * yy ** 2)
+    return np.clip((6 / 255 + (1 - 6 / 255) * img) * vig[..., None], 0, 1)
 
 
 def look(rgb, kind):
-    return (crt2(light(rgb, kind)) * 255 + 0.5).astype(np.int32)
+    return (tube(*signal(rgb, kind)) * 255 + 0.5).astype(np.int32)
 
 
 def shot(prefix, name):
