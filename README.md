@@ -7,6 +7,8 @@ YM2612 FM, SN76489 PSG and the DAC, played from MIDI clips by the console's own 
 
 VST®3 and CLAP · Windows x64 · GPL-3.0
 
+**English** · [Русский](README.ru.md) · [User manual](docs/manual.md) · [Руководство](docs/manual.ru.md)
+
 <img src="docs/img/all.gif" width="720" alt="The ALL page: the channels playing, each with its live output">
 
 </div>
@@ -18,7 +20,7 @@ samples in it, can be exported for an EverDrive and played on a real console.
 
 This is an **unofficial** project. It is not made or endorsed by the authors of MDMI or BlastEm, nor by Sega.
 
-**Status: preview (0.52.0).** Tested on one computer, in Ableton Live. Expect rough edges; see
+**Status: preview (0.53.0).** Tested on one computer, in Ableton Live. Expect rough edges; see
 [Known issues](#known-issues).
 
 ## At a glance
@@ -63,7 +65,7 @@ version is tested in a test host only: the version of Live it was made with does
 
 ## Features
 
-Click a section to open it.
+Click a section to open it. Everything in more detail: the [user manual](docs/manual.md).
 
 <details>
 <summary><b>ALL: every channel on one page</b></summary>
@@ -176,16 +178,18 @@ Click a section to open it.
 
 <br>
 
-<img src="docs/img/rom.gif" width="720" alt="The ROM's status screen, then the TV looks RGB and COMP">
+<img src="docs/img/rom.gif" width="720" alt="The ROM's status screen, then the TV and AV looks">
 
 - The ROM's status screen, the same one a real console shows: per channel its sound's name, a ribbon of hits
   scrolling left in the colour of the MIDI channel playing it, a level bar, the note, and the carrier's
   envelope with a dot running along it. PSG rows show their square wave and their envelope as 12 bars.
-- **TV: OFF | RGB | COMP** draws the screen as a CRT shows it over SCART (scanlines) or on a cheap composite
-  TV (blur, colour bleed, rainbow). Only the picture changes, not the sound.
+- **OFF | TV | AV** draws the screen as a CRT shows it over SCART (soft beam, scanlines, shadow mask) or on a
+  cheap composite TV (blur, colour bleed, rainbow). Only the picture changes, not the sound.
 - **EXPORT** writes a ROM for the SD card with your ROM bank (the 128 FM voices with their rows, the 128 PSG
   envelopes with theirs), the project's DAC samples and the places' names, for an EverDrive on a real console.
   There a Program Change plays a bank place, as in the plugin.
+
+  <img src="docs/img/export.gif" width="720" alt="EXPORT writes the ROM; the footer names channels not in the bank">
 - The footer names channels whose sound isn't a bank place (a dropped file, tweaks): put them in the bank with
   STORE first. The signature in the screen's top line is the same in the plugin and on the console when the
   card holds this bank and these samples.
@@ -197,6 +201,8 @@ Click a section to open it.
 <summary><b>Outputs and input: a track per channel</b></summary>
 
 <br>
+
+<img src="docs/img/routing.svg" width="720" alt="Routing: MIDI tracks into MDMI Slot, its outputs to audio tracks, an audio track into DAC In Ch 6">
 
 The plugin has a `Main` stereo output with everything, plus one per channel, named by what the channel plays:
 
@@ -235,11 +241,15 @@ section.
 | `.mdsnap` | snapshot of everything | LOAD, SAVE |
 | `.bin` | ROM for the EverDrive | EXPORT on the ROM page |
 
+<img src="docs/img/drop.gif" width="720" alt="A TFI dropped on channel 2, a WAV on a DAC note, an EEF on channel 8">
+
 - Drop files from Explorer. While a file hovers over the window, the footer says in yellow where it will go
   (`... > CH1, replaces ...`).
 - Drag a channel's row onto another to copy its sound (`COPY CH1 TO CH2, REPLACES ...`).
-- **UNDO** keeps 32 steps of files, bank places and preset steps; Shift+click redoes. Knob edits and
-  automation stay with the host's undo.
+- **STORE** writes the channel's sound into its bank place. **UNDO** keeps 32 steps of files, bank places, STORE
+  and preset steps; Shift+click redoes. Knob edits and automation stay with the host's undo.
+
+<img src="docs/img/undo.gif" width="720" alt="A tweak stored into the bank, undone and redone">
 - The Live set saves everything; nothing outside it is needed to open the project again.
 - Names in Cyrillic show transliterated in the window and on the ROM's screen; files keep them as they are.
 
@@ -301,6 +311,8 @@ section.
 
 ## Documentation
 
+- **[User manual](docs/manual.md)** ([Русский](docs/manual.ru.md)): every page and control, inputs and outputs,
+  MIDI CC, files, DAC samples, EXPORT, TV looks, UNDO and STORE, known limits.
 - [docs/GUIDE.md](docs/GUIDE.md): the pages, knobs, MIDI controllers and how the code works (English).
 - [docs/csm-vowels.md](docs/csm-vowels.md), [docs/dac-input-live.md](docs/dac-input-live.md),
   [docs/VISION.md](docs/VISION.md): CSM vowels, the DAC input in Live, the project's goals (Russian).

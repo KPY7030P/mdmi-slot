@@ -2587,6 +2587,55 @@ static void readme_click(int x, int y, int frames)
 	readme_press(false);
 }
 
+// A file from Explorer carried from x0, y0 to x, y over the frames (the footer says where it will go),
+// then dropped there.
+static void readme_drop(const char *file, int x, int y, int frames)
+{
+	wchar_t wide[MAX_PATH];
+	const int chars = MultiByteToWideChar(CP_UTF8, 0, file, -1, wide, MAX_PATH);
+	const SIZE_T size = sizeof(DROPFILES) + (chars + 1) * sizeof(wchar_t);
+	test_data data = {{&data_vtable}, GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)};
+	DROPFILES *files = GlobalLock(data.files);
+	files->pFiles = sizeof(DROPFILES);
+	files->fWide = TRUE;
+	memcpy((uint8_t *)files + sizeof(DROPFILES), wide, chars * sizeof(wchar_t));
+	GlobalUnlock(data.files);
+	IDropTarget *target = GetPropA(readme_window, "OleDropTargetInterface");
+	if (!target) {
+		GlobalFree(data.files);
+		return;
+	}
+	const int x0 = readme_x, y0 = readme_y;
+	DWORD effect = DROPEFFECT_COPY;
+	readme_pressed = 1;
+	for (int i = 0; i <= frames; i++) {
+		readme_x = x0 + (x - x0) * i / frames;
+		readme_y = y0 + (y - y0) * i / frames;
+		POINT screen = {readme_x, readme_y};
+		ClientToScreen(readme_window, &screen);
+		const POINTL point = {screen.x, screen.y};
+		effect = DROPEFFECT_COPY;
+		if (i == 0) {
+			target->lpVtbl->DragEnter(target, &data.iface, MK_LBUTTON, point, &effect);
+			effect = DROPEFFECT_COPY;
+		}
+		target->lpVtbl->DragOver(target, MK_LBUTTON, point, &effect);
+		readme_shot();
+	}
+	readme_wait(8);
+	POINT screen = {x, y};
+	ClientToScreen(readme_window, &screen);
+	const POINTL point = {screen.x, screen.y};
+	if (effect != DROPEFFECT_NONE) {
+		effect = DROPEFFECT_COPY;
+		target->lpVtbl->Drop(target, &data.iface, MK_LBUTTON, point, &effect);
+	} else {
+		target->lpVtbl->DragLeave(target);
+	}
+	readme_pressed = 0;
+	GlobalFree(data.files);
+}
+
 static void readme_frames(HWND window, const char *dir)
 {
 	readme_window = window;
@@ -2696,6 +2745,50 @@ static void readme_frames(HWND window, const char *dir)
 	readme_wait(40);
 	readme_extra_drums = false;
 
+	// Files from Explorer (copied beside the frames first): a TFI on channel 2's row, a WAV on the
+	// DAC's free key C-0, an EEF on channel 8's row.
+	readme_start("drop");
+	char file[MAX_PATH];
+	readme_x = 700;
+	readme_y = 300;
+	snprintf(file, sizeof(file), "%s\\Turtles Brass 02.tfi", dir);
+	readme_drop(file, RAIL_X, RAIL_CH2_Y, 12);
+	readme_wait(14);
+	readme_click(RAIL_X, RAIL_CH6_Y, 6);
+	readme_wait(4);
+	readme_move(700, 120, 8);
+	snprintf(file, sizeof(file), "%s\\Большая бочка из игры.wav", dir);
+	readme_drop(file, 260, 104, 12);
+	for (int i = 0; i < 3; i++) {
+		readme_on(5, 0, 120);
+		readme_wait(6);
+	}
+	readme_move(700, 330, 8);
+	snprintf(file, sizeof(file), "%s\\PSG Vibrato.eef", dir);
+	readme_drop(file, RAIL_X, RAIL_CH8_Y, 12);
+	readme_wait(16);
+
+	// STORE puts channel 1's tweak into its place, UNDO takes it back, Shift+UNDO brings it again.
+	readme_start("undo");
+	readme_click(RAIL_X, 64, 6);
+	readme_wait(4);
+	readme_move(OP_X[0] + 58, 230, 6);
+	readme_press(true);
+	readme_move(OP_X[0] + 58, 200, 10);
+	readme_press(false);
+	readme_wait(4);
+	readme_click(ACTION_STORE_X, BUTTON_Y, 8);
+	readme_wait(16);
+	readme_click(ACTION_UNDO_X, BUTTON_Y, 8);
+	readme_wait(16);
+	readme_move(ACTION_UNDO_X, BUTTON_Y + 1, 2);
+	readme_pressed = 1;
+	SendMessageA(window, WM_LBUTTONDOWN, MK_LBUTTON | MK_SHIFT, MAKELPARAM(readme_x, readme_y));
+	readme_shot();
+	SendMessageA(window, WM_LBUTTONUP, MK_SHIFT, MAKELPARAM(readme_x, readme_y));
+	readme_pressed = 0;
+	readme_wait(16);
+
 	// The bank: channel 1 tries the places one after another.
 	readme_start("bank");
 	readme_click(RAIL_X, 64, 6);
@@ -2742,12 +2835,23 @@ static void readme_frames(HWND window, const char *dir)
 	readme_click(BUTTON_ROM_X, BUTTON_Y, 6);
 	readme_move(400, 300, 6);
 	readme_wait(20);
-	readme_click(615, 40, 8);
-	readme_wait(20);
-	readme_click(650, 40, 6);
-	readme_wait(20);
-	readme_click(585, 40, 6);
+	readme_click(627, 40, 8);
+	readme_wait(24);
+	readme_click(663, 40, 6);
+	readme_wait(24);
+	readme_click(591, 40, 6);
 	readme_wait(4);
+
+	// EXPORT writes the ROM for the SD card (the file named in MDMI_TEST_EXPORT); the footer says which
+	// channels' sounds aren't bank places and where the file went.
+	readme_start("export");
+	static char env_export[64];
+	snprintf(env_export, sizeof(env_export), "MDMI_TEST_EXPORT=MDMI Slot.bin");
+	_putenv(env_export);
+	SetEnvironmentVariableA("MDMI_TEST_EXPORT", "MDMI Slot.bin");
+	readme_wait(4);
+	readme_click(452 + 40, BUTTON_Y, 8);
+	readme_wait(30);
 
 	for (int ch = 0; ch < 16; ch++) {
 		readme_off(ch);

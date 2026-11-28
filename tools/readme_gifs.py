@@ -12,9 +12,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 FRAME_MS = 85
-SCENES = ["all", "tour", "fm", "psg", "dac", "bank", "rom"]
+SCENES = ["all", "tour", "fm", "psg", "dac", "drop", "undo", "bank", "rom", "export"]
 # Stills: name -> (scene, frame).
-STILLS = {"all": ("all", 40)}
+STILLS = {"all": ("all", 40), "rom-tv": ("rom", 58), "rom-av": ("rom", 85)}
+# Scenes kept at every second frame: the TV looks change every pixel each frame, so their GIF is big.
+STEP = {"rom": 2}
 ARROW = [(0, 0), (0, 15), (4, 11), (7, 18), (10, 17), (7, 10), (12, 10)]
 
 
@@ -39,7 +41,8 @@ def main():
             scenes.setdefault(scene, []).append((int(frame), int(x), int(y), int(pressed) != 0))
     for scene in SCENES:
         images = []
-        for frame, x, y, pressed in scenes[scene]:
+        step = STEP.get(scene, 1)
+        for frame, x, y, pressed in scenes[scene][::step]:
             image = Image.open(frames_dir / f"{scene}-{frame:03d}.bmp").convert("RGB")
             images.append(pointer(image, x, y, pressed))
         for name, (still_scene, index) in STILLS.items():
@@ -48,7 +51,7 @@ def main():
                 Image.open(frames_dir / f"{scene}-{frame:03d}.bmp").convert("RGB").save(out_dir / f"{name}.png", optimize=True)
         paletted = [image.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for image in images]
         path = out_dir / f"{scene}.gif"
-        paletted[0].save(path, save_all=True, append_images=paletted[1:], duration=FRAME_MS, loop=0, optimize=True, disposal=1)
+        paletted[0].save(path, save_all=True, append_images=paletted[1:], duration=FRAME_MS * step, loop=0, optimize=True, disposal=1)
         print(f"{path}: {len(images)} frames, {path.stat().st_size / 1e6:.2f} MB")
 
 
