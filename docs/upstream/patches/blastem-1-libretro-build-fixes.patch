@@ -1,0 +1,36 @@
+diff --git a/config.c b/config.c
+index 5fc1254..9e83783 100644
+--- a/config.c
++++ b/config.c
+@@ -751,7 +751,7 @@ tern_node *set_machine_feeze_choice(tern_node *config, uint8_t choice)
+ 
+ void machine_freeze(tern_node *config, debug_callback callback, void *data, char *format, ...)
+ {
+-#ifdef ISLIB
++#ifdef IS_LIB
+ 	return;
+ #else
+ 	static uint8_t freeze_choice;
+diff --git a/libblastem.c b/libblastem.c
+index 3472c7f..f0e4479 100644
+--- a/libblastem.c
++++ b/libblastem.c
+@@ -588,3 +588,18 @@ char *read_bundled_file(char *name, uint32_t *sizeret)
+ 	}
+ 	return NULL;
+ }
++
++//the debug windows and oscilloscope belong to the SDL frontend
++uint8_t debug_create_window(uint8_t debug_type, char *caption, uint32_t width, uint32_t height, window_close_handler close_handler)
++{
++	return 0;
++}
++
++uint8_t scope_add_channel(oscilloscope *scope, const char *name, uint32_t sample_rate)
++{
++	return 0;
++}
++
++void scope_add_sample(oscilloscope *scope, uint8_t channel, int16_t value, uint8_t trigger)
++{
++}

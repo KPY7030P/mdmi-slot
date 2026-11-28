@@ -1,0 +1,145 @@
+diff --git a/Makefile b/Makefile
+index 870067f..b0f7bc3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -314,7 +314,7 @@ endif
+ endif
+ 
+ COREOBJS:=system.o genesis.o vdp.o io.o romdb.o hash.o xband.o realtec.o i2c.o nor.o kit_prof.o kit_script.o $(M68KOBJS) \
+-	sega_mapper.o multi_game.o megawifi.o $(NET) serialize.o $(TERMINAL) $(CONFIGOBJS) gst.o \
++	sega_mapper.o mdmi_bridge.o multi_game.o megawifi.o $(NET) serialize.o $(TERMINAL) $(CONFIGOBJS) gst.o \
+ 	$(TRANSOBJS) $(AUDIOOBJS) saves.o jcart.o gen_player.o coleco.o pico_pcm.o ymz263b.o \
+ 	segacd.o lc8951.o cdimage.o cdd_mcu.o cd_graphics.o cdd_fader.o sft_mapper.o mediaplayer.o \
+ 	laseractive.o upd78k2_dis.o upd78k2.o osd_font.o pd0178.o radica.o 32x.o 32x_video.o sh2.o \
+diff --git a/mdmi_bridge.c b/mdmi_bridge.c
+new file mode 100644
+index 0000000..a0a4e1c
+--- /dev/null
++++ b/mdmi_bridge.c
+@@ -0,0 +1,73 @@
++#include <stddef.h>
++#include "mdmi_bridge.h"
++#include "libretro.h"
++
++//Single producer, single consumer byte queues, so the host side of each may live on another thread
++#define QUEUE_SIZE 65536
++
++typedef struct {
++	uint32_t head;
++	uint32_t tail;
++	uint8_t data[QUEUE_SIZE];
++} byte_queue;
++
++static byte_queue rx, tx;
++
++static uint8_t queue_push(byte_queue *q, uint8_t value)
++{
++	uint32_t head = __atomic_load_n(&q->head, __ATOMIC_RELAXED);
++	if (head - __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) == QUEUE_SIZE) {
++		return 0;
++	}
++	q->data[head % QUEUE_SIZE] = value;
++	__atomic_store_n(&q->head, head + 1, __ATOMIC_RELEASE);
++	return 1;
++}
++
++static uint8_t queue_pop(byte_queue *q, uint8_t *value)
++{
++	uint32_t tail = __atomic_load_n(&q->tail, __ATOMIC_RELAXED);
++	if (tail == __atomic_load_n(&q->head, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	*value = q->data[tail % QUEUE_SIZE];
++	__atomic_store_n(&q->tail, tail + 1, __ATOMIC_RELEASE);
++	return 1;
++}
++
++uint8_t mdmi_bridge_rx_ready(void)
++{
++	return __atomic_load_n(&rx.tail, __ATOMIC_RELAXED) != __atomic_load_n(&rx.head, __ATOMIC_ACQUIRE);
++}
++
++uint8_t mdmi_bridge_rx_pop(void)
++{
++	uint8_t value = 0xFF;
++	queue_pop(&rx, &value);
++	return value;
++}
++
++void mdmi_bridge_tx_push(uint8_t value)
++{
++	queue_push(&tx, value);
++}
++
++//Host API: returns the number of bytes accepted
++RETRO_API size_t mdmi_midi_write(const uint8_t *data, size_t length)
++{
++	size_t written = 0;
++	while (written < length && queue_push(&rx, data[written])) {
++		written++;
++	}
++	return written;
++}
++
++//Host API: returns the number of bytes read
++RETRO_API size_t mdmi_midi_read(uint8_t *data, size_t length)
++{
++	size_t read = 0;
++	while (read < length && queue_pop(&tx, data + read)) {
++		read++;
++	}
++	return read;
++}
+diff --git a/mdmi_bridge.h b/mdmi_bridge.h
+new file mode 100644
+index 0000000..d8f88cf
+--- /dev/null
++++ b/mdmi_bridge.h
+@@ -0,0 +1,12 @@
++#ifndef MDMI_BRIDGE_H_
++#define MDMI_BRIDGE_H_
++
++#include <stdint.h>
++
++//Emulated side of the Mega EverDrive USB port (0xA130E2 data, 0xA130E4 status)
++//These run on the emulation thread, from the MED mapper register handlers
++uint8_t mdmi_bridge_rx_ready(void);
++uint8_t mdmi_bridge_rx_pop(void);
++void mdmi_bridge_tx_push(uint8_t value);
++
++#endif //MDMI_BRIDGE_H_
+diff --git a/sega_mapper.c b/sega_mapper.c
+index f67a36b..fd738a0 100644
+--- a/sega_mapper.c
++++ b/sega_mapper.c
+@@ -1,5 +1,6 @@
+ #include "genesis.h"
+ #include "util.h"
++#include "mdmi_bridge.h"
+ 
+ uint16_t read_sram_w(uint32_t address, m68k_context * context)
+ {
+@@ -330,6 +331,9 @@ m68k_context * write_bank_reg_w(uint32_t address, m68k_context * context, uint16
+ {
+ 	genesis_context * gen = context->system;
+ 	if (gen->mapper_type == MAPPER_SEGA_MED_V2 && (address & 0xF0) < 0xF0) {
++		if ((address & 0xFE) == 0xE2) {
++			mdmi_bridge_tx_push(value);
++		}
+ 		// ignore writes to other MED extended registers for now
+ 		return context;
+ 	}
+@@ -443,9 +447,11 @@ uint16_t med_reg_read_w(uint32_t address, void *vcontext)
+ 	m68k_context *context = vcontext;
+ 	switch (address & 0xFE)
+ 	{
++	case 0xE2:
++		return mdmi_bridge_rx_pop();
+ 	case 0xE4:
+-		//ensure USB serial read returns "not-ready" status
+-		return 0x02;
++		//USB serial status: always ready to write, ready to read when the host has queued MIDI
++		return 0x02 | (mdmi_bridge_rx_ready() ? 0x04 : 0);
+ 	default:
+ #ifdef NEW_CORE
+ 		return context->prefetch;

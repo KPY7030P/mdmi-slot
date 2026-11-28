@@ -1,0 +1,98 @@
+diff --git a/src/midi.c b/src/midi.c
+index 5145b6a..ef00214 100644
+--- a/src/midi.c
++++ b/src/midi.c
+@@ -1002,6 +1002,8 @@ static void enable_dac(bool enable)
+ {
+     deviceChannels[5].ops = enable ? &DAC_VTable : &FM_VTable;
+     synth_enable_dac(enable);
++    // The driver's load reset the PSG.
++    midi_psg_chip_reset();
+ }
+ 
+ static void set_fm_chan_parameter(DeviceChannel* devChan, u8 controller, u8 value)
+diff --git a/src/midi_psg.c b/src/midi_psg.c
+index 82a5655..ec40de9 100644
+--- a/src/midi_psg.c
++++ b/src/midi_psg.c
+@@ -209,6 +209,22 @@ static void apply_envelope_step(MidiPsgChannel* psgChan)
+     apply_attenuation(psgChan, effective_attenuation(psgChan));
+ }
+ 
++// Loading a Z80 driver resets the PSG (SGDK's PSG_reset): tone 0 and silence on every channel.
++// The shadow now says the same, and a sounding note is written again, so it keeps its pitch and
++// level instead of playing tone 0 or staying silent until its envelope changes.
++void midi_psg_chip_reset(void)
++{
++    for (u8 chan = 0; chan < MAX_PSG_CHANS; chan++) {
++        MidiPsgChannel* psgChan = psg_channel(chan);
++        psgChan->freq = 0;
++        psgChan->attenuation = PSG_ATTENUATION_SILENCE;
++        if (psgChan->noteOn) {
++            apply_tone(psgChan, envelope_tone(psgChan));
++            apply_attenuation(psgChan, effective_attenuation(psgChan));
++        }
++    }
++}
++
+ void midi_psg_note_on(u8 chan, u8 pitch, s8 cents, u8 velocity)
+ {
+     if (pitch < MIN_MIDI_KEY) {
+diff --git a/src/midi_psg.h b/src/midi_psg.h
+index e5bb02e..e657e07 100644
+--- a/src/midi_psg.h
++++ b/src/midi_psg.h
+@@ -25,3 +25,4 @@ void midi_psg_pan(u8 chan, u8 pan);
+ void midi_psg_tick(u16 delta);
+ void midi_psg_load_envelope(const u8* eef);
+ void midi_psg_pitch(u8 chan, u8 pitch, s8 cents);
++void midi_psg_chip_reset(void);
+diff --git a/tests/unit/main.c b/tests/unit/main.c
+index d2449c4..bf2bc69 100644
+--- a/tests/unit/main.c
++++ b/tests/unit/main.c
+@@ -226,6 +226,7 @@ int main(void)
+         midi_test(test_midi_sets_pitch_bend_sensitivity_with_odd_ordering),
+         midi_test(test_midi_logs_invalid_rpn_upon_data_entry),
+         midi_test(test_midi_psg_supports_extreme_pitch_bend_sensitivity),
++        midi_test(test_midi_psg_note_sounds_on_after_dac_switch),
+ 
+         midi_dac_test(test_midi_dac_plays_note),
+         midi_dac_test(test_midi_dac_stops_note),
+diff --git a/tests/unit/test_midi_psg.c b/tests/unit/test_midi_psg.c
+index affbb29..41077c3 100644
+--- a/tests/unit/test_midi_psg.c
++++ b/tests/unit/test_midi_psg.c
+@@ -428,4 +428,17 @@ void test_midi_psg_supports_extreme_pitch_bend_sensitivity(UNUSED void** state)
+ 
+     expect_psg_tone(PSG_CH1, TONE_NTSC_A2);
+     __real_midi_pitch_bend(MIDI_CHANNEL_7, MIDI_PITCH_BEND_MIN);
+-}
+\ No newline at end of file
++}
++// Switching the DAC loads another Z80 driver, which resets the PSG: a sounding note is written
++// again with its tone and level.
++void test_midi_psg_note_sounds_on_after_dac_switch(UNUSED void** state)
++{
++    expect_psg_attenuation(0, PSG_ATTENUATION_LOUDEST);
++    expect_psg_tone(0, 254);
++    __real_midi_note_on(MIN_PSG_CHAN, 69, MAX_MIDI_VOLUME);
++
++    expect_value(__wrap_synth_enable_dac, enable, true);
++    expect_psg_tone(0, 254);
++    expect_psg_attenuation(0, PSG_ATTENUATION_LOUDEST);
++    __real_midi_cc(0, CC_GENMDM_ENABLE_DAC, 127);
++}
+diff --git a/tests/unit/test_midi_psg.h b/tests/unit/test_midi_psg.h
+index bfb01a6..e42fea0 100644
+--- a/tests/unit/test_midi_psg.h
++++ b/tests/unit/test_midi_psg.h
+@@ -26,4 +26,5 @@ void test_midi_shifts_semitone_in_psg_envelope(UNUSED void** state);
+ void test_midi_pitch_shift_handles_upper_limit_psg_envelope(UNUSED void** state);
+ void test_midi_pitch_shift_handles_lower_limit_psg_envelope(UNUSED void** state);
+ void test_midi_loads_psg_envelope(UNUSED void** state);
+-void test_midi_psg_supports_extreme_pitch_bend_sensitivity(UNUSED void** state);
+\ No newline at end of file
++void test_midi_psg_supports_extreme_pitch_bend_sensitivity(UNUSED void** state);
++void test_midi_psg_note_sounds_on_after_dac_switch(UNUSED void** state);
+\ No newline at end of file
