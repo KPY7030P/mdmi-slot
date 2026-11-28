@@ -2434,6 +2434,301 @@ static void stage56_crash(HWND window, const char *dir)
 	printf("    stage 56's crash loop took %lu ms\n", (unsigned long)(GetTickCount() - took));
 }
 
+// The README's pictures (MDMI_README_FRAMES=<folder>): instead of the checks, a short groove plays
+// while a pretend mouse goes through the pages; every frame is <folder>\<scene>-NNN.bmp, and
+// frames.txt lists scene, frame, mouse x, y and button. tools/readme_gifs.py makes the GIFs.
+static HWND readme_window;
+static const char *readme_dir;
+static FILE *readme_list;
+static char readme_scene[32];
+static int readme_frame, readme_beat, readme_x = -1, readme_y = -1, readme_pressed;
+static bool readme_groove_on = true, readme_ch8 = true, readme_extra_drums;
+static uint8_t readme_held[16][4];
+static int readme_count[16];
+
+static void readme_off(int ch)
+{
+	for (int i = 0; i < readme_count[ch]; i++) {
+		send_midi((uint8_t)(0x80 | ch), readme_held[ch][i], 0);
+	}
+	readme_count[ch] = 0;
+}
+
+static void readme_on(int ch, int note, int velocity)
+{
+	send_midi((uint8_t)(0x90 | ch), (uint8_t)note, (uint8_t)velocity);
+	if (readme_count[ch] < 4) {
+		readme_held[ch][readme_count[ch]++] = (uint8_t)note;
+	}
+}
+
+// Two bars of eighths a turn, C, Am, F, G: chord on 1, bass on 2, PSG lead on 7, a slow PSG on 8,
+// noise on 10, DAC drums on 6. A step is four frames, about 125 bpm.
+static void readme_groove(int beat)
+{
+	if (beat % 4) {
+		return;
+	}
+	static const int ROOTS[4] = {48, 45, 41, 43};
+	static const int ARP[8] = {0, 1, 2, 3, 2, 1, 0, 3};
+	const int s = (beat / 4) % 32, bar = s / 8, step = s % 8, root = ROOTS[bar];
+	const int third = bar == 1 ? 3 : 4;
+	const int tones[4] = {0, third, 7, 12};
+	if (step == 0) {
+		readme_off(0);
+		readme_on(0, root + 12, 90);
+		readme_on(0, root + 12 + third, 90);
+		readme_on(0, root + 19, 90);
+	}
+	if (step % 2 == 0) {
+		readme_off(1);
+		readme_on(1, root - 12 + (step % 4 == 2 ? 12 : 0), 110);
+	}
+	readme_off(6);
+	readme_on(6, root + 24 + tones[ARP[step]], 100);
+	if (readme_ch8 && step % 4 == 0) {
+		readme_off(7);
+		readme_on(7, root + 31, 90);
+	}
+	readme_off(9);
+	readme_on(9, 60, step % 2 ? 70 : 110);
+	readme_off(5);
+	if (step == 0 || step == 5) {
+		readme_on(5, 35, 120);
+	}
+	if (step == 2 || step == 6) {
+		readme_on(5, 37, 110);
+	}
+	if (readme_extra_drums && step % 2) {
+		static const int MORE[4] = {41, 45, 41, 48};
+		readme_on(5, MORE[(step / 2) % 4], 90);
+	}
+}
+
+static void readme_shot(void)
+{
+	if (readme_groove_on) {
+		readme_groove(readme_beat);
+	}
+	readme_beat++;
+	capture(readme_window);
+	char prefix[MAX_PATH], name[16];
+	snprintf(prefix, sizeof(prefix), "%s\\%s", readme_dir, readme_scene);
+	snprintf(name, sizeof(name), "%03d", readme_frame);
+	save_bmp(prefix, name);
+	fprintf(readme_list, "%s %d %d %d %d\n", readme_scene, readme_frame, readme_x, readme_y, readme_pressed);
+	fflush(readme_list);
+	readme_frame++;
+	run_ms(55);
+}
+
+static void readme_start(const char *scene)
+{
+	snprintf(readme_scene, sizeof(readme_scene), "%s", scene);
+	readme_frame = 0;
+}
+
+static void readme_wait(int frames)
+{
+	for (int i = 0; i < frames; i++) {
+		readme_shot();
+	}
+}
+
+// The mouse glides to x, y over the frames, dragging if the button is down.
+static void readme_move(int x, int y, int frames)
+{
+	const int x0 = readme_x < 0 ? x : readme_x, y0 = readme_y < 0 ? y : readme_y;
+	for (int i = 1; i <= frames; i++) {
+		readme_x = x0 + (x - x0) * i / frames;
+		readme_y = y0 + (y - y0) * i / frames;
+		SendMessageA(readme_window, WM_MOUSEMOVE, readme_pressed ? MK_LBUTTON : 0, MAKELPARAM(readme_x, readme_y));
+		readme_shot();
+	}
+}
+
+static void readme_press(bool down)
+{
+	readme_pressed = down;
+	SendMessageA(readme_window, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0, MAKELPARAM(readme_x, readme_y));
+}
+
+static void readme_click(int x, int y, int frames)
+{
+	readme_move(x, y, frames);
+	readme_press(true);
+	readme_shot();
+	readme_press(false);
+}
+
+static void readme_frames(HWND window, const char *dir)
+{
+	readme_window = window;
+	readme_dir = dir;
+	char path[MAX_PATH];
+	snprintf(path, sizeof(path), "%s\\frames.txt", dir);
+	readme_list = fopen(path, "w");
+	if (!readme_list) {
+		return;
+	}
+	set_param(1100, 88);
+	set_param(1200, 38);
+	set_param(GLOBAL_DAC_ID, 1);
+	run_ms(600);
+
+	// The hero: ALL with everything playing.
+	readme_start("all");
+	click(window, BUTTON_ALL_X, BUTTON_Y);
+	readme_wait(64);
+
+	// The pages one after another.
+	readme_start("tour");
+	readme_x = 200;
+	readme_y = 300;
+	readme_click(BUTTON_EDITOR_X, BUTTON_Y, 6);
+	readme_wait(10);
+	readme_click(RAIL_X, RAIL_CH8_Y, 6);
+	readme_wait(10);
+	readme_click(RAIL_X, RAIL_CH6_Y, 6);
+	readme_wait(10);
+	readme_click(BUTTON_BANK_X, BUTTON_Y, 6);
+	readme_wait(10);
+	readme_click(BUTTON_ROM_X, BUTTON_Y, 6);
+	readme_wait(12);
+	readme_click(BUTTON_ALL_X, BUTTON_Y, 6);
+	readme_wait(8);
+
+	// The FM page: channel 1's chord while the carriers' release and the modulator's level move.
+	readme_start("fm");
+	readme_click(RAIL_X, 64, 6);
+	readme_click(BUTTON_EDITOR_X, BUTTON_Y, 6);
+	readme_wait(6);
+	readme_move(OP_X[3] + 58, 391, 6);
+	readme_press(true);
+	readme_move(OP_X[3] + 58, 331, 16);
+	readme_press(false);
+	readme_wait(4);
+	readme_move(OP_X[0] + 58, 230, 6);
+	readme_press(true);
+	readme_move(OP_X[0] + 58, 280, 14);
+	readme_move(OP_X[0] + 58, 210, 14);
+	readme_press(false);
+	readme_wait(6);
+	readme_move(OP_X[3] + 58, 291, 6);
+	readme_press(true);
+	readme_move(OP_X[3] + 58, 331, 14);
+	readme_press(false);
+	readme_wait(10);
+
+	// The PSG page: an envelope drawn while channel 8 plays, then an arpeggio row under it.
+	readme_start("psg");
+	readme_ch8 = false;
+	readme_off(7);
+	readme_click(RAIL_X, RAIL_CH8_Y, 6);
+	readme_wait(4);
+	readme_move(ENV_X + 1, ENV_LEVEL_Y + 2, 6);
+	readme_press(true);
+	for (int i = 1; i <= 30; i++) {
+		const int x = ENV_X + 1 + (ENV_RIGHT - 4 - ENV_X) * i / 30;
+		const double fall = (double)i / 30;
+		const int wobble = (int)(8 * sin(i * 1.3));
+		int y = ENV_LEVEL_Y + 2 + (int)(fall * fall * 90) + (i > 6 ? wobble : 0);
+		y = y < ENV_LEVEL_Y + 1 ? ENV_LEVEL_Y + 1 : y > ENV_LEVEL_BOTTOM - 2 ? ENV_LEVEL_BOTTOM - 2 : y;
+		readme_move(x, y, 1);
+		if (i % 8 == 0) {
+			readme_off(7);
+			readme_on(7, 69, 100);
+		}
+	}
+	readme_press(false);
+	for (int i = 0; i < 3; i++) {
+		readme_off(7);
+		readme_on(7, 67 + 2 * i, 100);
+		readme_wait(8);
+	}
+	// The row's four steps: 0, +12, +7, +3.
+	static const int SHIFTS[4] = {0, 12, 7, 3};
+	readme_move(PSG_COL(0) + 8, ARP_Y(ARP_PSG_LY, 0), 8);
+	readme_press(true);
+	for (int i = 1; i <= 16; i++) {
+		readme_move(PSG_COL(i / 4 < 4 ? i / 4 : 3) + 8 + (i % 4) * 20, ARP_Y(ARP_PSG_LY, SHIFTS[i / 4 < 4 ? i / 4 : 3]), 1);
+	}
+	readme_press(false);
+	for (int i = 0; i < 4; i++) {
+		readme_off(7);
+		readme_on(7, 64 + 3 * i, 100);
+		readme_wait(8);
+	}
+	readme_off(7);
+	readme_ch8 = true;
+
+	// The DAC page: more drums, the grid lights the keys that sound.
+	readme_start("dac");
+	readme_extra_drums = true;
+	readme_click(RAIL_X, RAIL_CH6_Y, 6);
+	readme_move(560, 300, 10);
+	readme_wait(40);
+	readme_extra_drums = false;
+
+	// The bank: channel 1 tries the places one after another.
+	readme_start("bank");
+	readme_click(RAIL_X, 64, 6);
+	readme_click(BUTTON_BANK_X, BUTTON_Y, 6);
+	readme_wait(4);
+	for (int i = 0; i < 4; i++) {
+		readme_click(BANK_ROW_X, 102 + 20 * (4 + i * 2), 4);
+		readme_wait(5);
+	}
+	// NEW makes a library (MDMI_TEST_NEW names it); two places are dragged into it and tried.
+	readme_click(560, 190, 6);
+	readme_wait(4);
+	// Each drag is made at once, as stage 22c's: a slow drag into the library, with the window's
+	// timer running meanwhile, crashes the plugin (ROADMAP).
+	for (int i = 0; i < 2; i++) {
+		const int y = 102 + 20 * (6 + i * 4);
+		readme_move(BANK_ROW_X, y, 5);
+		readme_pressed = 1;
+		readme_shot();
+		drag_to(window, BANK_ROW_X, y, 600, 200);
+		readme_x = 600;
+		readme_y = 200;
+		readme_shot();
+		readme_pressed = 0;
+		readme_wait(4);
+	}
+	for (int i = 0; i < 2; i++) {
+		readme_click(600, 102 + 20 * i, 4);
+		readme_wait(6);
+	}
+	readme_move(BANK_ROW_X, 300, 4);
+	for (int i = 0; i < 8; i++) {
+		wheel(window, BANK_ROW_X, 300, -120 * 3);
+		readme_wait(1);
+	}
+	for (int i = 0; i < 4; i++) {
+		readme_click(BANK_ROW_X, 162 + 40 * i, 4);
+		readme_wait(6);
+	}
+
+	// The ROM's own screen, then the TV looks.
+	readme_start("rom");
+	set_param(1100, 88);
+	readme_click(BUTTON_ROM_X, BUTTON_Y, 6);
+	readme_move(400, 300, 6);
+	readme_wait(20);
+	readme_click(615, 40, 8);
+	readme_wait(20);
+	readme_click(650, 40, 6);
+	readme_wait(20);
+	readme_click(585, 40, 6);
+	readme_wait(4);
+
+	for (int ch = 0; ch < 16; ch++) {
+		readme_off(ch);
+	}
+	fclose(readme_list);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 3) {
@@ -2517,6 +2812,10 @@ int main(int argc, char **argv)
 		} while (count_color(0, HEADER_H, COLOR_PLAYING) == 0 && GetTickCount() - start < BOOT_TIMEOUT_MS);
 		CHECK(count_color(0, HEADER_H, COLOR_PLAYING) > 0, "header says the engine runs after %lu ms", GetTickCount() - start);
 		run_ms(500);
+		if (getenv("MDMI_README_FRAMES")) {
+			readme_frames(window, getenv("MDMI_README_FRAMES"));
+			goto readme_done;
+		}
 
 		capture(window);
 		int quiet = count_color(HEADER_H, HEIGHT, COLOR_PLAYING);
@@ -5114,6 +5413,7 @@ int main(int argc, char **argv)
 		gui->set_scale(plugin, 1.0);
 	}
 
+readme_done:
 	gui->destroy(plugin);
 	DestroyWindow(parent);
 	plugin->deactivate(plugin);
