@@ -568,9 +568,11 @@ static void fill(mdmi_gui *g, int x, int y, int w, int h, uint32_t color)
 	if (g->sp) {
 		color = color == C_FM_DARK ? C_SP_DARK : color == C_FM || color == C_FM_LIGHT ? C_SP : color;
 	}
-	for (int row = y; row < y + h && row < GUI_HEIGHT; row++) {
+	// Clipped on all four sides (stage 65): what follows the mouse (the dragged name of BANK) is drawn
+	// left of or above the window when the mouse is there, or forgotten as -1, -1 when it leaves.
+	for (int row = y < 0 ? 0 : y; row < y + h && row < GUI_HEIGHT; row++) {
 		uint32_t *line = g->pixels + row * GUI_WIDTH;
-		for (int col = x; col < x + w && col < GUI_WIDTH; col++) {
+		for (int col = x < 0 ? 0 : x; col < x + w && col < GUI_WIDTH; col++) {
 			line[col] = color;
 		}
 	}
@@ -8334,7 +8336,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
 	case WM_MOUSELEAVE:
 		g->tracking = false;
 		g->hint_waits = false;
-		if (!g->dragging && g->copy_from < 0) {
+		// A held press keeps where the mouse was: a row of BANK drops there (stage 65).
+		if (!g->dragging && g->copy_from < 0 && g->row_list < 0) {
 			g->mouse_x = g->mouse_y = -1;
 		}
 		return 0;

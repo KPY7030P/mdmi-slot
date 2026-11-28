@@ -4326,6 +4326,34 @@ int main(int argc, char **argv)
 			CHECK(GetFileAttributesA(new_bank) != INVALID_FILE_ATTRIBUTES && count_color_in(528, 690, 80, 88, COLOR_HINT) > 30, "NEW makes the folder and an empty library, open in list B");
 			static uint8_t empty[1 << 17], now[1 << 17];
 			const size_t empty_size = read_file(new_bank, empty, sizeof(empty));
+			// Stage 65: the same drag made slowly, notes playing, the window's timer and paint between
+			// the moves (it crashed while recording the README: the name at the mouse was drawn above
+			// the window's picture). On the way it passes the top edge and leaves the window up and left,
+			// as a held mouse can; UNDO takes it back for the checks below.
+			{
+				send_midi(0x90, 60, 100);
+				send_midi(0x93, 64, 100);
+				SendMessageA(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(BANK_ROW_X, BANK_ROW3_Y));
+				static const int AWAY[4][2] = {{BANK_ROW_X, 4}, {-30, -30}, {-30, 150}, {BANK_ROW_X, 150}};
+				for (int step = 1; step <= 16; step++) {
+					const int x = step <= 4 ? AWAY[step - 1][0] : BANK_ROW_X + (b_x - BANK_ROW_X) * (step - 4) / 12;
+					const int y = step <= 4 ? AWAY[step - 1][1] : 150 + (200 - 150) * (step - 4) / 12;
+					SendMessageA(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, y));
+					SendMessageA(window, WM_TIMER, 1, 0);
+					run_ms(40);
+					capture(window);
+				}
+				SendMessageA(window, WM_LBUTTONUP, 0, MAKELPARAM(b_x, 200));
+				run_ms(50);
+				send_midi(0x80, 60, 0);
+				send_midi(0x83, 64, 0);
+				size_t slow = read_file(new_bank, now, sizeof(now));
+				CHECK(slow == empty_size && memcmp(now, empty, slow), "a ROM place dragged slowly into the new library while notes play is written, no crash");
+				click(window, ACTION_UNDO_X, BUTTON_Y);
+				run_ms(50);
+				slow = read_file(new_bank, now, sizeof(now));
+				CHECK(slow == empty_size && !memcmp(now, empty, slow), "UNDO takes the slow drag back");
+			}
 			// Place 3 of the ROM bank dragged into the library.
 			drag_to(window, BANK_ROW_X, BANK_ROW3_Y, b_x, 200);
 			run_ms(50);
