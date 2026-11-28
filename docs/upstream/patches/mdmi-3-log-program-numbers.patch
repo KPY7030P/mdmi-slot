@@ -1,0 +1,43 @@
+diff --git a/src/midi.c b/src/midi.c
+index 5145b6a..ff7b0d0 100644
+--- a/src/midi.c
++++ b/src/midi.c
+@@ -675,7 +675,7 @@ static void store_program(const u8* data, u16 length)
+             fmPreset.operators[i].ssgEg = data[16 + i * 11];
+         }
+         midi_fm_store_preset(program, &fmPreset);
+-        log_info("Prg %d: FM preset stored", program);
++        log_info("Prg %d: FM preset stored", program + 1);
+         break;
+     }
+     default:
+@@ -692,7 +692,7 @@ static void clear_program(const u8* data, u16 length)
+     switch (type) {
+     case STORE_PROGRAM_TYPE_FM:
+         midi_fm_clear_preset(program);
+-        log_info("Prg %d: FM preset cleared", program);
++        log_info("Prg %d: FM preset cleared", program + 1);
+         break;
+     default:
+         log_warn("Invalid clear program type: %d", type);
+@@ -811,9 +811,9 @@ static void dump_preset_request(const u8* data, u16 length)
+         const FmPreset* preset = midi_fm_get_stored_preset(program);
+         if (preset != NULL) {
+             send_preset_dump(program, SYSEX_COMMAND_PRESET_DATA, preset);
+-            log_info("Prg %d: FM preset dumped", program);
++            log_info("Prg %d: FM preset dumped", program + 1);
+         } else {
+-            log_warn("Prg %d: No FM preset to dump", program);
++            log_warn("Prg %d: No FM preset to dump", program + 1);
+         }
+         break;
+     }
+@@ -1220,7 +1220,7 @@ static void store_program_from_channel(u8 ch, u8 program)
+     FOREACH_DEV_CHAN_WITH_MIDI(ch, devChan) {
+         if (devChan->ops == &FM_VTable) {
+             midi_fm_store_preset_from_channel(devChan->num, program);
+-            log_info("Prg %d: FM preset stored", program);
++            log_info("Prg %d: FM preset stored", program + 1);
+             break; // first chan we find only
+         }
+     }

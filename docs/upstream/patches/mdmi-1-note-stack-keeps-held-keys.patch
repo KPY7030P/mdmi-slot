@@ -1,0 +1,261 @@
+diff --git a/src/midi.c b/src/midi.c
+index 5145b6a..1963350 100644
+--- a/src/midi.c
++++ b/src/midi.c
+@@ -486,7 +486,9 @@ void midi_note_off(u8 chan, u8 pitch)
+     MidiChannel* midiChannel = &midiChannels[chan];
+     note_priority_remove(&midiChannel->notePriority, pitch);
+ 
+-    u8 nextMostRecentPitch = note_priority_pop(&midiChannel->notePriority);
++    // Read the top without taking it, so the stack keeps exactly the held keys. A pop here lost
++    // the sounding note whenever a key that was not sounding was raised.
++    u8 nextMostRecentPitch = note_priority_peek(&midiChannel->notePriority);
+     bool handledRetrigger = false;
+     bool singleVoice = is_single_voice_channel(chan, true);
+ 
+@@ -494,7 +496,6 @@ void midi_note_off(u8 chan, u8 pitch)
+         if (isChannelPlayingNote(devChan, pitch)) {
+             if (!handledRetrigger && singleVoice && nextMostRecentPitch != 0) {
+                 if (midiChannel->portamento) {
+-                    note_priority_push(&midiChannel->notePriority, nextMostRecentPitch);
+                     devChan->glideTargetPitch = nextMostRecentPitch;
+                 } else {
+                     dev_chan_note_on(devChan, nextMostRecentPitch, midiChannel->lastVelocity);
+@@ -519,6 +520,8 @@ static void dev_chan_note_off(DeviceChannel* devChan, u8 pitch)
+ {
+     devChan->noteOn = false;
+     devChan->pitch = 0;
++    // A voice let go mid-glide keeps no target, or its next note would glide to it without a key-on.
++    devChan->glideTargetPitch = 0;
+     devChan->ops->noteOff(devChan->num, pitch);
+ }
+ 
+@@ -606,9 +609,12 @@ DeviceChannel* midi_channel_mappings(void)
+ 
+ static void all_notes_off(u8 ch)
+ {
++    // Keys held before the panic are forgotten, or a later release would start one of them again.
++    note_priority_init(&midiChannels[ch].notePriority);
+     FOREACH_DEV_CHAN_WITH_MIDI(ch, devChan) {
+         devChan->noteOn = false;
+         devChan->pitch = 0;
++        devChan->glideTargetPitch = 0;
+         devChan->ops->allNotesOff(devChan->num);
+     }
+ }
+diff --git a/src/note_priority.c b/src/note_priority.c
+index e5b3c90..b49b115 100644
+--- a/src/note_priority.c
++++ b/src/note_priority.c
+@@ -25,6 +25,16 @@ u8 note_priority_pop(NotePriorityStack* notePriority)
+     return notePriority->slot[notePriority->top--];
+ }
+ 
++// The most recent pitch, left on the stack; 0 when it is empty.
++u8 note_priority_peek(NotePriorityStack* notePriority)
++{
++    if (notePriority->top == -1) {
++        return 0;
++    }
++
++    return notePriority->slot[notePriority->top];
++}
++
+ void note_priority_remove(NotePriorityStack* notePriority, u8 pitch)
+ {
+     s16 writeCursor = -1;
+diff --git a/src/note_priority.h b/src/note_priority.h
+index 56d03c4..db0dfba 100644
+--- a/src/note_priority.h
++++ b/src/note_priority.h
+@@ -11,6 +11,7 @@ typedef struct NotePriorityStack {
+ void note_priority_init(NotePriorityStack* notePriority);
+ void note_priority_push(NotePriorityStack* notePriority, u8 pitch);
+ u8 note_priority_pop(NotePriorityStack* notePriority);
++u8 note_priority_peek(NotePriorityStack* notePriority);
+ void note_priority_remove(NotePriorityStack* notePriority, u8 pitch);
+ bool note_priority_isFull(NotePriorityStack* notePriority);
+ u8 note_priority_count(NotePriorityStack* notePriority);
+diff --git a/tests/unit/main.c b/tests/unit/main.c
+index d2449c4..ab44928 100644
+--- a/tests/unit/main.c
++++ b/tests/unit/main.c
+@@ -440,6 +440,11 @@ int main(void)
+         midi_portamento_test(test_midi_portamento_sets_portamento_time_to_maximum),
+         midi_portamento_test(test_midi_portamento_default_portamento_time_set),
+         midi_portamento_test(test_midi_portamento_glides_with_fine_tune),
++        midi_portamento_test(test_midi_portamento_legato_chain_glides_on_every_note),
++        midi_portamento_test(test_midi_portamento_raising_a_held_key_below_keeps_the_glide),
++        midi_portamento_test(test_midi_note_stack_keeps_a_held_note_after_another_raised),
++        midi_portamento_test(test_midi_portamento_keeps_a_held_note_after_another_raised),
++        midi_portamento_test(test_midi_note_stack_without_portamento_as_before),
+ 
+         midi_finetune_test(test_midi_finetune_max),
+         midi_finetune_test(test_midi_finetune_min),
+diff --git a/tests/unit/test_midi_portamento.c b/tests/unit/test_midi_portamento.c
+index 13ce5a1..5f71840 100644
+--- a/tests/unit/test_midi_portamento.c
++++ b/tests/unit/test_midi_portamento.c
+@@ -462,3 +462,149 @@ void test_midi_portamento_glides_with_fine_tune(UNUSED void** state)
+     expect_synth_pitch(chan, 2, 0x468);
+     midi_tick(1);
+ }
++
++// A PORTA legato chain of 5 notes, each key raised after the next is pressed. Every new
++// note glides (its target set, no Note On to the chip), raising the key that no longer sounds
++// changes nothing, and the chip's Note Off comes only with the last key. Before, raising the
++// non-sounding key took the sounding note off the stack, and the third note struck.
++static void tick_gliding(u8 ticks)
++{
++    for (u8 i = 0; i < ticks; i++) {
++        expect_synth_pitch_any();
++        midi_tick(1);
++    }
++}
++
++void test_midi_portamento_legato_chain_glides_on_every_note(UNUSED void** state)
++{
++    const u8 chan = 0;
++    const u8 notes[] = { 45, 48, 52, 55, 60 };
++    DeviceChannel* devChan = &__real_midi_channel_mappings()[chan];
++    __real_midi_cc(chan, CC_PORTAMENTO_ENABLE, 127);
++
++    expect_synth_pitch(chan, 2, 0x439);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, notes[0], MAX_MIDI_VOLUME);
++    midi_tick(1);
++
++    for (u8 i = 1; i < sizeof(notes); i++) {
++        __real_midi_note_on(chan, notes[i], MAX_MIDI_VOLUME);
++        assert_int_equal(devChan->glideTargetPitch, notes[i]);
++        tick_gliding(8);
++        __real_midi_note_off(chan, notes[i - 1]);
++        assert_int_equal(devChan->glideTargetPitch, notes[i]);
++        assert_true(devChan->noteOn);
++        tick_gliding(8);
++    }
++
++    expect_value(__wrap_synth_note_off, channel, chan);
++    __real_midi_note_off(chan, notes[sizeof(notes) - 1]);
++    midi_tick(1);
++}
++
++// With three keys held the middle one raised changes nothing either; the top one raised glides
++// back to the one below it, the stack holding exactly the held keys.
++void test_midi_portamento_raising_a_held_key_below_keeps_the_glide(UNUSED void** state)
++{
++    const u8 chan = 0;
++    DeviceChannel* devChan = &__real_midi_channel_mappings()[chan];
++    __real_midi_cc(chan, CC_PORTAMENTO_ENABLE, 127);
++
++    expect_synth_pitch(chan, 2, 0x439);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, 45, MAX_MIDI_VOLUME);
++    __real_midi_note_on(chan, 48, MAX_MIDI_VOLUME);
++    __real_midi_note_on(chan, 52, MAX_MIDI_VOLUME);
++    tick_gliding(8);
++    __real_midi_note_off(chan, 48);
++    assert_int_equal(devChan->glideTargetPitch, 52);
++    tick_gliding(8);
++    __real_midi_note_off(chan, 52);
++    assert_int_equal(devChan->glideTargetPitch, 45);
++    // A glide down ends once its whole note reaches the target, here within the first semitone.
++    tick_gliding(4);
++    expect_value(__wrap_synth_note_off, channel, chan);
++    __real_midi_note_off(chan, 45);
++    midi_tick(1);
++}
++
++// Without PORTA the raised top key strikes the one below it, also after a key below
++// was raised; the last key sends Note Off.
++// strikes), press and raise C: A strikes again, it is not silent while held.
++void test_midi_note_stack_keeps_a_held_note_after_another_raised(UNUSED void** state)
++{
++    const u8 chan = 0;
++    expect_synth_pitch(chan, 4, 0x284);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_C4, MAX_MIDI_VOLUME);
++    expect_synth_pitch(chan, 4, 0x2a9);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_CS4, MAX_MIDI_VOLUME);
++
++    expect_synth_pitch(chan, 4, 0x284);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_off(chan, MIDI_PITCH_CS4);
++
++    expect_synth_pitch(chan, 6, 0x47a);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_AS6, MAX_MIDI_VOLUME);
++    expect_synth_pitch(chan, 4, 0x284);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_off(chan, MIDI_PITCH_AS6);
++
++    expect_value(__wrap_synth_note_off, channel, chan);
++    __real_midi_note_off(chan, MIDI_PITCH_C4);
++}
++
++// The same with Porta On: every raise glides back to A, nothing goes silent until A is raised.
++void test_midi_portamento_keeps_a_held_note_after_another_raised(UNUSED void** state)
++{
++    const u8 chan = 0;
++    __real_midi_cc(chan, CC_PORTAMENTO_ENABLE, 127);
++    expect_synth_pitch(chan, 4, 0x284);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_C4, MAX_MIDI_VOLUME);
++    __real_midi_note_on(chan, MIDI_PITCH_CS4, MAX_MIDI_VOLUME);
++    __real_midi_note_off(chan, MIDI_PITCH_CS4);
++    __real_midi_note_on(chan, MIDI_PITCH_AS6, MAX_MIDI_VOLUME);
++    __real_midi_note_off(chan, MIDI_PITCH_AS6);
++
++    expect_value(__wrap_synth_note_off, channel, chan);
++    __real_midi_note_off(chan, MIDI_PITCH_C4);
++}
++
++
++void test_midi_note_stack_without_portamento_as_before(UNUSED void** state)
++{
++    const u8 chan = 0;
++    expect_synth_pitch(chan, 4, 0x284);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_C4, MAX_MIDI_VOLUME);
++    expect_synth_pitch(chan, 4, 0x2a9);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_CS4, MAX_MIDI_VOLUME);
++    expect_synth_pitch(chan, 6, 0x47a);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_on(chan, MIDI_PITCH_AS6, MAX_MIDI_VOLUME);
++
++    __real_midi_note_off(chan, MIDI_PITCH_C4);
++
++    expect_synth_pitch(chan, 4, 0x2a9);
++    expect_synth_volume_any();
++    expect_synth_note_on(chan);
++    __real_midi_note_off(chan, MIDI_PITCH_AS6);
++
++    expect_value(__wrap_synth_note_off, channel, chan);
++    __real_midi_note_off(chan, MIDI_PITCH_CS4);
++}
+diff --git a/tests/unit/test_midi_portamento.h b/tests/unit/test_midi_portamento.h
+index 892e0c2..30e97e6 100644
+--- a/tests/unit/test_midi_portamento.h
++++ b/tests/unit/test_midi_portamento.h
+@@ -18,3 +18,8 @@ void test_midi_portamento_sets_portamento_time_to_minimum(UNUSED void** state);
+ void test_midi_portamento_sets_portamento_time_to_maximum(UNUSED void** state);
+ void test_midi_portamento_default_portamento_time_set(UNUSED void** state);
+ void test_midi_portamento_glides_with_fine_tune(UNUSED void** state);
++void test_midi_portamento_legato_chain_glides_on_every_note(UNUSED void** state);
++void test_midi_portamento_raising_a_held_key_below_keeps_the_glide(UNUSED void** state);
++void test_midi_note_stack_keeps_a_held_note_after_another_raised(UNUSED void** state);
++void test_midi_portamento_keeps_a_held_note_after_another_raised(UNUSED void** state);
++void test_midi_note_stack_without_portamento_as_before(UNUSED void** state);
