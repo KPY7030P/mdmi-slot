@@ -3035,10 +3035,10 @@ index 222a443..28df429 100644
  void synth_enable_dac(bool enable);
 +void synth_restore_chip(void);
 diff --git a/src/ui.c b/src/ui.c
-index 66cd230..7bc5c5b 100644
+index 66cd230..10547a8 100644
 --- a/src/ui.c
 +++ b/src/ui.c
-@@ -2,552 +2,2661 @@
+@@ -2,552 +2,2674 @@
  #include "comm/comm.h"
  #include "comm/comm_everdrive.h"
  #include "comm/comm_everdrive_pro.h"
@@ -3532,6 +3532,13 @@ index 66cd230..7bc5c5b 100644
 +static u16 rightMoving;
 +static u16 dotShown[6];
 +static u8 dotsRefresh;
++// Stage 64: the key draw_dots gives a hidden dot (Y 0, X 128); 0xFFFF until it first looks (hidden too).
++// A curve is not redrawn while its dot is on the screen: the dot's hide reaches the sprite table only at
++// the next VBlank, and a curve rebuilt meanwhile left the dot a frame beside nothing.
++static inline bool dot_on_screen(u8 ch)
++{
++    return dotShown[ch] != 128 && dotShown[ch] != 0xFFFF;
++}
 +// The ribbon's own hits: a channel's, or in Ch3 Special channel 3's operators too.
 +static u16 ribbonHitMask;
 +static u8 operatorHitsSeen[3];
@@ -4065,14 +4072,14 @@ index 66cd230..7bc5c5b 100644
 -        draw_text(DEV_CH_TEXT[i], 1, MIDI_Y + (i * 2));
 +    if (v >= CHANS) {
 +        return envelopes[FM_CHANS + v - CHANS].release;
-     }
--    VDP_setTextPalette(PAL0);
++    }
 +    u16 frames = envelopes[v].release;
 +    if (v == CH3_CHAN && specialOn) {
 +        for (u8 op = 0; op < 3; op++) {
 +            frames = envelopes[FM_CHANS + op].release > frames ? envelopes[FM_CHANS + op].release : frames;
 +        }
-+    }
+     }
+-    VDP_setTextPalette(PAL0);
 +    return frames;
  }
  
@@ -4495,7 +4502,7 @@ index 66cd230..7bc5c5b 100644
 +    // Still VBlank at the end: a VInt long enough to reach the picture would show here.
 +    if (!(*(volatile u16*)VDP_CTRL_PORT & 8)) {
 +        ui_stat_vdp_outside += n;
-+    }
+     }
 +    // The NTSC counter goes back from 0xEA to 0xE5 once in VBlank: a VInt across it gains 6.
 +    const u8 to = *(volatile u8*)0xC00008;
 +    const u8 lines = to >= from ? to - from : to + 6 - from;
@@ -4504,7 +4511,7 @@ index 66cd230..7bc5c5b 100644
 +    }
 +    if (lines > ui_stat_vint_lines_max) {
 +        ui_stat_vint_lines_max = lines;
-     }
++    }
 +    ui_stat_vint_lines_count[lines > 11 ? 11 : lines]++;
 +}
 +
@@ -4519,14 +4526,14 @@ index 66cd230..7bc5c5b 100644
 +static u8 sinceHit[CHANS], sinceRelease[CHANS];
 +static u16 liveShown[CHANS];
 +#define LIVE_UNKNOWN 0xFFFF
-+
+ 
+-    if (commInited) {
+-        VDP_clearTextArea(COMM_EXTRA_X, MAX_EFFECTIVE_Y + 1, 5, 1);
 +static u8 live_chip(u8 ch)
 +{
 +    return ch >= FM_CHANS ? 1 : ch == CH3_CHAN && specialOn ? 2 : 0;
 +}
- 
--    if (commInited) {
--        VDP_clearTextArea(COMM_EXTRA_X, MAX_EFFECTIVE_Y + 1, 5, 1);
++
 +static u16 live_colour(u8 ch, bool on)
 +{
 +    const u8 chip = live_chip(ch);
@@ -4601,17 +4608,17 @@ index 66cd230..7bc5c5b 100644
 +        live_work(delta);
 +    }
 +}
-+
-+// The noise's texture (W19): 4 cells of PAL3 cycle, brightness by the loudness -------------------
-+
-+static u16 noiseKey = NOT_DRAWN;
-+static u16 noiseDrawn = NOT_DRAWN;
  
 -    s16 led_level = percent == 0 ? 0 : (percent / (100 / LED_TILE_COUNT)) + 1;
 -    for (u16 i = 0; i < LED_TILE_COUNT; i++) {
 -        u16 tile_index = TILE_LED_INDEX + i + LED_TILE_OFF_OFFSET;
 -        if (i < led_level) {
 -            tile_index -= LED_TILE_OFF_OFFSET;
++// The noise's texture (W19): 4 cells of PAL3 cycle, brightness by the loudness -------------------
++
++static u16 noiseKey = NOT_DRAWN;
++static u16 noiseDrawn = NOT_DRAWN;
++
 +// Silent and no key on channel 10: the chip is looked at every 8th frame only.
 +static bool noiseResting;
 +
@@ -4928,6 +4935,7 @@ index 66cd230..7bc5c5b 100644
 +    c->written = 0;
 +    curveDirty |= 1 << ch;
 +    rightMoving |= 1 << ch;
++    dotsRefresh |= 1 << ch;
 +    dot_reseat(ch);
 +}
 +
@@ -5155,7 +5163,7 @@ index 66cd230..7bc5c5b 100644
 +    }
 +    // A curve at a time: rastered once, then its tiles.
 +    for (u8 ch = 0; ch < FM_CHANS; ch++) {
-+        if (!(curveDirty & 1 << ch)) {
++        if (!(curveDirty & 1 << ch) || dot_on_screen(ch)) {
 +            continue;
 +        }
 +        Curve* c = &curves[ch];
@@ -5448,6 +5456,11 @@ index 66cd230..7bc5c5b 100644
 +            // The top row empty; the DAC's table owns the row below.
 +            want = 0x8000;
 +        } else if (ch < FM_CHANS) {
++            if ((curveDirty & 1 << ch) && dot_on_screen(ch)) {
++                // Its dot hides this frame; the old curve stays until then (stage 64).
++                rightMoving |= 1 << ch;
++                continue;
++            }
 +            const bool ready = !(curveDirty & 1 << ch) && curves[ch].crossed;
 +            want = ready ? 0x4000 | (ch == CH3_CHAN && specialOn ? PAL3 : PAL0) << 8 : 0x2000;
 +        } else {

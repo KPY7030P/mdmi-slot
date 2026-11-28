@@ -2598,6 +2598,92 @@ static int compare_ints(const void *a, const void *b)
 	return *(const int *)a - *(const int *)b;
 }
 
+// Stages 24c, 37 and 66: the copy's changes against the driver's trace `rom_in` (left as it is). The
+// driver's trace first takes its free stretches shorter than DAC_GAP_MS between two busy ones as busy:
+// a steal or a retrigger frees the voice's bits for up to a ROM frame while the sample goes on (stage 64:
+// 17 ms on one frame phase, output 6 sounding all through), and sampled once a millisecond, that edge
+// falls either side of one frame; two frames is the tolerance the delays already have. The copy's trace
+// stays as it is: a short gap there would be the copy's defect. Returns the changes missing either way.
+#define DAC_GAP_MS (2 * DAC_BLOCK_MS)
+static int dac_shown_judge(const uint8_t *rom_in, bool talk, int *edges_out, int *outliers_out, int *low, int *high, int *median_out)
+{
+	static uint8_t rom[DAC_SHOWN_MS];
+	memcpy(rom, rom_in, sizeof(rom));
+	for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+		for (int t = 1; t < shown_ms; t++) {
+			if ((rom[t - 1] >> v & 1) && !(rom[t] >> v & 1)) {
+				int end = t;
+				while (end < shown_ms && !(rom[end] >> v & 1)) {
+					end++;
+				}
+				if (end < shown_ms && end - t < DAC_GAP_MS) {
+					for (int u = t; u < end; u++) {
+						rom[u] |= (uint8_t)(1 << v);
+					}
+				}
+				t = end;
+			}
+		}
+	}
+	// Every change of the copy, voice by voice, found again in the driver and how much later.
+	int delays[256], edges = 0, missing = 0;
+	for (int t = 1; t < shown_ms; t++) {
+		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+			const int was = shown_copy[t - 1] >> v & 1, now = shown_copy[t] >> v & 1;
+			if (was == now) {
+				continue;
+			}
+			// The copy reckons a sample's end from its blocks, the driver ends it on its block: up to
+			// a block either way (the stage's definition: within a block of PCM4).
+			int found = INT32_MIN;
+			for (int u = t - DAC_BLOCK_MS > 1 ? t - DAC_BLOCK_MS : 1; u < t + 200 && u < shown_ms && found == INT32_MIN; u++) {
+				found = (rom[u - 1] >> v & 1) == was && (rom[u] >> v & 1) == now ? u - t : INT32_MIN;
+			}
+			if (found == INT32_MIN) {
+				if (talk && missing < 6) {
+					printf("    the copy's voice %d %s at %d ms: not in the driver\n", v + 1, now ? "starts" : "ends", t);
+				}
+				missing++;
+			} else if (edges < 256) {
+				delays[edges++] = found;
+			}
+		}
+	}
+	// And no change of the driver that the copy didn't make before it.
+	int unseen = 0;
+	for (int t = 1; t < shown_ms; t++) {
+		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
+			const int was = rom[t - 1] >> v & 1, now = rom[t] >> v & 1;
+			if (was == now) {
+				continue;
+			}
+			bool made = false;
+			for (int u = t + DAC_BLOCK_MS < shown_ms - 1 ? t + DAC_BLOCK_MS : shown_ms - 1; u > t - 200 && u > 0 && !made; u--) {
+				made = (shown_copy[u - 1] >> v & 1) == was && (shown_copy[u] >> v & 1) == now;
+			}
+			if (talk && !made && unseen < 6) {
+				printf("    the driver's voice %d %s at %d ms: not in the copy\n", v + 1, now ? "starts" : "ends", t);
+			}
+			unseen += !made;
+		}
+	}
+	missing += unseen;
+	int sorted[256];
+	memcpy(sorted, delays, sizeof(int) * (size_t)edges);
+	qsort(sorted, (size_t)edges, sizeof(int), compare_ints);
+	const int median = edges ? sorted[edges / 2] : 0;
+	int outliers = 0;
+	for (int i = 0; i < edges; i++) {
+		outliers += abs(delays[i] - median) > 34;
+	}
+	*edges_out = edges;
+	*outliers_out = outliers;
+	*low = edges ? sorted[0] : 0;
+	*high = edges ? sorted[edges - 1] : 0;
+	*median_out = median;
+	return missing;
+}
+
 static void test_dac_shown(void)
 {
 	dac_set set = {0};
@@ -2664,81 +2750,30 @@ static void test_dac_shown(void)
 		midi(0x85, note, 0);
 		dac_shown_follow(400);
 	}
-	// Stage 37 (architect): a steal stops the old sample and starts the new one through the driver's
-	// command bits, and its busy bit is clear for a millisecond or two; sampled once a millisecond, that
-	// window shows on some layouts only. The voice never goes free for the player, so a free stretch of
-	// the driver's trace shorter than a ROM frame between two busy ones counts as busy. The copy's trace
-	// stays as it is: a short gap there would be the copy's defect.
-	for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-		for (int t = 1; t < shown_ms; t++) {
-			if ((shown_rom[t - 1] >> v & 1) && !(shown_rom[t] >> v & 1)) {
-				int end = t;
-				while (end < shown_ms && !(shown_rom[end] >> v & 1)) {
-					end++;
-				}
-				if (end < shown_ms && end - t < DAC_BLOCK_MS) {
-					for (int u = t; u < end; u++) {
-						shown_rom[u] |= (uint8_t)(1 << v);
-					}
-				}
-				t = end;
-			}
-		}
-	}
-	// Every change of the copy, voice by voice, found again in the driver and how much later.
-	int delays[256], edges = 0, missing = 0;
-	for (int t = 1; t < shown_ms; t++) {
-		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-			const int was = shown_copy[t - 1] >> v & 1, now = shown_copy[t] >> v & 1;
-			if (was == now) {
-				continue;
-			}
-			// The copy reckons a sample's end from its blocks, the driver ends it on its block: up to
-			// a block either way (the stage's definition: within a block of PCM4).
-			int found = INT32_MIN;
-			for (int u = t - DAC_BLOCK_MS > 1 ? t - DAC_BLOCK_MS : 1; u < t + 200 && u < shown_ms && found == INT32_MIN; u++) {
-				found = (shown_rom[u - 1] >> v & 1) == was && (shown_rom[u] >> v & 1) == now ? u - t : INT32_MIN;
-			}
-			if (found == INT32_MIN) {
-				if (missing < 6) {
-					printf("    the copy's voice %d %s at %d ms: not in the driver\n", v + 1, now ? "starts" : "ends", t);
-				}
-				missing++;
-			} else if (edges < 256) {
-				delays[edges++] = found;
-			}
-		}
-	}
-	// And no change of the driver that the copy didn't make before it.
-	int unseen = 0;
-	for (int t = 1; t < shown_ms; t++) {
-		for (int v = 0; v < PATCH_DAC_VOICES; v++) {
-			const int was = shown_rom[t - 1] >> v & 1, now = shown_rom[t] >> v & 1;
-			if (was == now) {
-				continue;
-			}
-			bool made = false;
-			for (int u = t + DAC_BLOCK_MS < shown_ms - 1 ? t + DAC_BLOCK_MS : shown_ms - 1; u > t - 200 && u > 0 && !made; u--) {
-				made = (shown_copy[u - 1] >> v & 1) == was && (shown_copy[u] >> v & 1) == now;
-			}
-			if (!made && unseen < 6) {
-				printf("    the driver's voice %d %s at %d ms: not in the copy\n", v + 1, now ? "starts" : "ends", t);
-			}
-			unseen += !made;
-		}
-	}
-	missing += unseen;
-	int sorted[256];
-	memcpy(sorted, delays, sizeof(int) * (size_t)edges);
-	qsort(sorted, (size_t)edges, sizeof(int), compare_ints);
-	const int median = edges ? sorted[edges / 2] : 0;
-	int outliers = 0;
-	for (int i = 0; i < edges; i++) {
-		outliers += abs(delays[i] - median) > 34;
-	}
+	int edges = 0, outliers = 0, low = 0, high = 0, median = 0;
+	const int missing = dac_shown_judge(shown_rom, true, &edges, &outliers, &low, &high, &median);
 	printf("    %d changes of the copy: %d missing in the driver, delays %d-%d ms around %d, %d more than 34 ms off; roll %d voice(s) shown, %d in the driver; five keys gave %d others\n",
-		edges + missing, missing, edges ? sorted[0] : 0, edges ? sorted[edges - 1] : 0, median, outliers, roll_copy, roll_rom, five);
+		edges + missing, missing, low, high, median, outliers, roll_copy, roll_rom, five);
 	check(edges >= 20 && missing == 0 && outliers == 0, "the window's DAC voices change as the driver's own, voice by voice, one delay within two ROM frames");
+	// Stage 66: the judge still finds a real pause: the driver's trace with 3 ROM frames (50 ms) free in
+	// the middle of a voice that sounds 150 ms or more in both traces.
+	static uint8_t paused[DAC_SHOWN_MS];
+	memcpy(paused, shown_rom, sizeof(paused));
+	int at = -1;
+	for (int t = 1, run = 0; t < shown_ms && at < 0; t++) {
+		run = (shown_copy[t] & 1) && (shown_rom[t] & 1) ? run + 1 : 0;
+		at = run >= 150 ? t - 100 : -1;
+	}
+	int paused_missing = 0;
+	if (at > 0) {
+		for (int t = at; t < at + 50; t++) {
+			paused[t] &= (uint8_t)~1;
+		}
+		int e, o, l, h, m;
+		paused_missing = dac_shown_judge(paused, false, &e, &o, &l, &h, &m);
+	}
+	printf("    a 50 ms pause of voice 1 at %d ms in the driver's trace: %d changes missing\n", at, paused_missing);
+	check(at > 0 && paused_missing >= 2, "the DAC voices' judge finds a pause of three ROM frames in the driver (stage 66)");
 	check(roll_copy == 1 && roll_rom == 1 && five == 4 && out, "a roll on one key keeps one voice, a fifth key takes the oldest's, a one-shot plays on released");
 	midi(0xB5, 123, 0);
 	set_global(GLOBAL_DAC, 0);
