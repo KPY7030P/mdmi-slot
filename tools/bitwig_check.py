@@ -5,6 +5,9 @@
     python tools/bitwig_check.py judge [DIR]      judge recorded WAVs again (default build/bitwig-probe)
     python tools/bitwig_check.py automation       MDMI Automation: lines drawn in the arrangement play
     python tools/bitwig_check.py two              MDMI Two: two instances do not hear each other
+    python tools/bitwig_check.py run vst3         the same plan on MDMI Test VST3 (the VST3 build)
+    python tools/bitwig_check.py dacloop          the ROM's drums on K6 under an arrangement loop (MDMI Test)
+    python tools/bitwig_check.py dacin            MDMI DAC In: a track's sine through "DAC In Ch 6"
 
 Shared Bitwig (bitwig-probe README): touched only through probe.py, one run at a time, exit 3 means wait.
 No Docker build or test while it runs (D100).
@@ -415,12 +418,12 @@ def side_config(name, set_rel, extra):
     return path, c['out_dir']
 
 
-def probe_run(cfg, bars, notes):
+def probe_run(cfg, bars, notes, params=(), extra=()):
     path = os.path.join(OUT, os.path.basename(cfg)[:-5] + '-notes.json')
-    json.dump({'notes': notes}, open(path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    json.dump({'notes': notes, 'params': list(params)}, open(path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     waited = 0
     while True:
-        p = subprocess.run([sys.executable, PROBE, 'run', '--config', cfg, '--bars', bars, '--notes', path])
+        p = subprocess.run([sys.executable, PROBE, 'run', '--config', cfg, '--bars', bars, '--notes', path] + list(extra))
         if p.returncode != 3 or waited >= WAIT_MAX:
             return p.returncode
         time.sleep(WAIT_STEP)
@@ -495,11 +498,72 @@ def two():
     return 1 if fails else 0
 
 
-def run():
+LOOP_PASSES = 8
+
+
+def dacloop():
+    """The ROM's kit on K6 under an arrangement loop, as bars 111-114 of the Live set (stages 51, 58; D97, D98):
+    closed hat (41) in eighths, kick (35) on 1 and 3, snare (37) on 2 and 4, crash (48) over the loop's third bar.
+    DAC Enable goes on at 1.1, the kit plays bars 2-5, the loop 2-5 returns LOOP_PASSES times. Each pass must
+    sound as the first (level per 16th within 3 dB, no 16th lost), and a bar after the last pass is silent."""
+    cfg, d = side_config('DAC Loop', 'MDMI Test/MDMI Test.bwproject', {})
+    kit = [(41, 1 + i * 0.5, 0.4) for i in range(8)] + [(35, 1, 1.5), (37, 2, 1.5), (35, 3, 1.5), (37, 4, 1.5)]
+    notes = [note(b, q, k, dur, 6) for b in range(2, 6) for k, q, dur in kit]
+    notes.append(note(4, 1, 48, 4, 6))
+    params = [dict(bar=1, beat_in_bar=1, name='DAC Enable', value=1.0)]
+    code = probe_run(cfg, '1-6', notes, params, ['--loop', '2-5', '--passes', str(LOOP_PASSES), '--tail-beats', '4'])
+    if code != 0:
+        print('probe.py вышел с кодом %d' % code)
+        return 2
+    w = wav_of(d, 'REC Ch6')
+
+    def sixteenths(p):
+        b0 = beat(2) + 16 * p
+        return [db(seg_of(w, b0 + i * 0.25, b0 + (i + 1) * 0.25)) for i in range(64)]
+
+    first = sixteenths(0)
+    worst, lost = 0.0, 0
+    for p in range(1, LOOP_PASSES + 1):
+        cur = sixteenths(p)
+        lost += sum(1 for a, c in zip(first, cur) if a > SOUND_DB and c < SOUND_DB)
+        worst = max(worst, max(abs(a - c) for a, c in zip(first, cur) if a > SOUND_DB + 20))
+    end = beat(2) + 16 * (LOOP_PASSES + 1)
+    tail = db(seg_of(w, end + 3, end + 4))
+    ok = lost == 0 and worst < 3 and tail < SILENCE_DB and max(first) > SOUND_DB + 20
+    print('dac-loop     %s  барабаны DAC под лупом, %d возвратов: каждый проход как первый (хуже всего %.1f дБ '
+          'на шестнадцатую, пропало %d); после лупа тишина: %.0f дБ'
+          % ('OK  ' if ok else 'FAIL', LOOP_PASSES, worst, lost, tail))
+    return 0 if ok else 1
+
+
+def dacin():
+    """MDMI DAC In (bitwig-probe session): track SRC plays a steady sine into "DAC In Ch 6". DAC Enable on at
+    1.1; the input sounds on Ch 6 and Main once the DAC is on (~0.3 s), at the source's pitch, and not before."""
+    cfg, d = side_config('DAC In', 'MDMI DAC In/MDMI DAC In.bwproject', {'audio_tracks': ['REC Main', 'REC Ch6']})
+    params = [dict(bar=2, beat_in_bar=1, name='DAC Enable', value=1.0)]
+    code = probe_run(cfg, '1-4', [], params)
+    if code != 0:
+        print('probe.py вышел с кодом %d' % code)
+        return 2
+    c6, m = wav_of(d, 'REC Ch6'), wav_of(d, 'REC Main')
+    before = db(seg_of(c6, beat(1) + 0.25, beat(1) + 3.75))
+    on6, onm = db(seg_of(c6, beat(3), beat(4, 4))), db(seg_of(m, beat(3), beat(4, 4)))
+    f = f0(seg_of(c6, beat(3), beat(3) + 1), c6[1])
+    cents = 1200 * math.log2(f / 440.0) if f > 0 else 9999
+    ok = before < SILENCE_DB and on6 > SOUND_DB and onm > SOUND_DB and abs(cents) < 30
+    print('dac-in       %s  вход DAC In Ch 6: тишина до DAC Enable (%.0f дБ), потом звучит на Ch 6 (%.0f дБ) и '
+          'Main (%.0f дБ); высота 440 Гц, %+.0f цент' % ('OK  ' if ok else 'FAIL', before, on6, onm, cents))
+    return 0 if ok else 1
+
+
+def run(name=None):
+    cfg, out = CFG, TOOL_OUT
+    if name == 'vst3':
+        cfg, out = side_config('Test VST3', 'MDMI Test VST3/MDMI Test VST3.bwproject', {})
     last = write_notes()
     waited = 0
     while True:
-        p = subprocess.run([sys.executable, PROBE, 'run', '--config', CFG, '--bars', '1-%d' % last,
+        p = subprocess.run([sys.executable, PROBE, 'run', '--config', cfg, '--bars', '1-%d' % last,
                             '--notes', NOTES])
         if p.returncode != 3 or waited >= WAIT_MAX:
             break
@@ -508,7 +572,7 @@ def run():
     if p.returncode != 0:
         print('probe.py вышел с кодом %d' % p.returncode)
         return 2
-    return 1 if judge(TOOL_OUT) else 0
+    return 1 if judge(out) else 0
 
 
 if __name__ == '__main__':
@@ -517,7 +581,11 @@ if __name__ == '__main__':
     if cmd == 'notes':
         write_notes()
     elif cmd == 'run':
-        sys.exit(run())
+        sys.exit(run(sys.argv[2] if len(sys.argv) > 2 else None))
+    elif cmd == 'dacloop':
+        sys.exit(dacloop())
+    elif cmd == 'dacin':
+        sys.exit(dacin())
     elif cmd == 'automation':
         sys.exit(automation())
     elif cmd == 'two':

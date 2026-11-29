@@ -382,6 +382,13 @@ The plugin has 11 stereo outputs: **Main** with everything, and one per channel,
 3. Set **Monitor** to **In**.
 4. `Main` keeps playing everything: mute or route away the MDMI track itself, or you hear the channels twice.
 
+**In Bitwig** (CLAP), the separate outputs show up only as chains of the device:
+
+1. On the MDMI Slot device press the **⇄** button, then **Add Missing Chains**. Each output becomes a chain.
+2. The track plays the sum of all chains, Main included: mute the channel chains you take apart, or you hear them
+   twice.
+3. To give a channel its own track, set an audio track's input to that chain of MDMI Slot (`Ch 1 FM1` …).
+
 A channel's output carries all its notes, also its chord's notes on borrowed voices. Channel 3 in Ch3 Special
 includes MIDI 11-13. The output ids never change, so Live sets made with older versions keep their routing.
 
