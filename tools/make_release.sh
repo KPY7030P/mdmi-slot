@@ -25,6 +25,12 @@ case "$LABEL" in
 esac
 echo "Build $LABEL"
 
+# The DAC loop test reads the check set's notes, made from the owner's Live set, which is not in the tree.
+NOTES="build/stage58/notes-110-114.txt"
+if [ -f "$ROOT/$NOTES" ]; then
+	mkdir -p "$WORK/build/stage58" && cp "$ROOT/$NOTES" "$WORK/$NOTES"
+fi
+
 failures=0
 sh "$WORK/tools/test/run_tests.sh" > "$DIST/$TAG-tests.log" 2>&1 || failures=$?
 if [ "$failures" != 0 ]; then
