@@ -20,7 +20,7 @@ samples in it, can be exported for an EverDrive and played on a real console.
 
 This is an **unofficial** project. It is not made or endorsed by the authors of MDMI or BlastEm, nor by Sega.
 
-**Status: preview (0.53.0).** Tested on one computer, in Ableton Live. Expect rough edges; see
+**Status: 1.0.0.** Tested on one computer, in Ableton Live (VST3) and Bitwig Studio 6.1 (CLAP and VST3). See
 [Known issues](#known-issues).
 
 ## At a glance
@@ -46,8 +46,8 @@ This is an **unofficial** project. It is not made or endorsed by the authors of 
 To update, replace the files while the host is closed: Live locks the VST3 while it runs. Bank libraries live
 in the folder `MDMI Banks` next to the plugin file; updating leaves it as it is.
 
-**Requirements:** Windows, 64-bit (tested on Windows 11), and a VST3 host (tested in Ableton Live). The CLAP
-version is tested in a test host only: the version of Live it was made with does not load CLAP plugins.
+**Requirements:** Windows, 64-bit (tested on Windows 11), and a VST3 or CLAP host. Tested in Ableton Live
+(VST3) and Bitwig Studio 6.1 (CLAP and VST3).
 
 ## Quick start in Ableton Live
 
@@ -62,6 +62,16 @@ version is tested in a test host only: the version of Live it was made with does
 7. Save the Live set: the project keeps everything, knobs, the bank, dropped files and samples.
 
 <img src="docs/img/tour.gif" width="720" alt="A tour of the pages: EDITOR for FM, PSG and DAC, then BANK, ROM and ALL">
+
+## Quick start in Bitwig Studio
+
+1. Put MDMI Slot (CLAP or VST3) on an instrument track. MIDI channel 1 plays the first FM channel.
+2. To play channel N from another track: on that track a **Channel Map** sends its notes to channel N, and on
+   the MDMI track a **Note Receiver** takes them from that track.
+3. For separate outputs press **⇄** on the device, then **Add Missing Chains**: each output becomes a chain.
+   The track plays all chains, Main included, so mute the chains you take apart; an audio track takes a
+   channel by setting its input to that chain.
+4. The project keeps everything, as in Live.
 
 ## Features
 
@@ -219,8 +229,8 @@ includes MIDI 11-13.
 
 In Live: make an audio track per channel, set **Audio From** to the plugin's track and then **Ch 1 FM1** …
 **Ch 10 Noise**, and Monitor to **In**. `Main` keeps playing everything, so mute or route away the plugin's
-own track, or you hear the channels twice. Separate outputs exist only in the emulator: a real console has one
-mixed output.
+own track, or you hear the channels twice. In Bitwig, the outputs are chains of the device (**⇄**, **Add
+Missing Chains**). Separate outputs exist only in the emulator: a real console has one mixed output.
 
 The input `DAC In Ch 6` (Live shows it as Sidechain) plays another track's audio through the DAC; see the DAC
 section.
@@ -250,7 +260,8 @@ section.
   and preset steps; Shift+click redoes. Knob edits and automation stay with the host's undo.
 
 <img src="docs/img/undo.gif" width="720" alt="A tweak stored into the bank, undone and redone">
-- The Live set saves everything; nothing outside it is needed to open the project again.
+
+- The host's project saves everything; nothing outside it is needed to open the project again.
 - Names in Cyrillic show transliterated in the window and on the ROM's screen; files keep them as they are.
 
 </details>

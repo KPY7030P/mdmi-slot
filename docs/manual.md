@@ -4,7 +4,7 @@
 
 This manual explains what each part of the window does, where sounds, files and audio go, and what the console can
 and cannot do. Every section opens on a click. The pictures are recorded from the real plugin window (version
-0.53.0). The developer's guide is [GUIDE.md](GUIDE.md).
+1.0.0). The developer's guide is [GUIDE.md](GUIDE.md).
 
 <img src="img/tour.gif" width="720" alt="A tour of the pages: EDITOR for FM, PSG and DAC, then BANK, ROM and ALL">
 
@@ -361,6 +361,9 @@ DAC play only on their own voice. Notes beyond the free voices are cut (`CUT` in
 
 **In Live**, to play several channels from one instrument: put MDMI Slot on a MIDI track. On each other MIDI track set
 **MIDI To** to that track, then to **MDMI Slot** and the channel (1-10).
+
+**In Bitwig**: on the other track a **Channel Map** sends its notes to channel N, and on the MDMI track a **Note
+Receiver** takes them from that track.
 
 </details>
 
