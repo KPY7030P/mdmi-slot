@@ -3,6 +3,8 @@
     python tools/bitwig_check.py notes            write build/bitwig-check/tests.json (no Bitwig)
     python tools/bitwig_check.py run              play it with probe.py, then judge (Bitwig must be free)
     python tools/bitwig_check.py judge [DIR]      judge recorded WAVs again (default build/bitwig-probe)
+    python tools/bitwig_check.py automation       MDMI Automation: lines drawn in the arrangement play
+    python tools/bitwig_check.py two              MDMI Two: two instances do not hear each other
 
 Shared Bitwig (bitwig-probe README): touched only through probe.py, one run at a time, exit 3 means wait.
 No Docker build or test while it runs (D100).
@@ -85,6 +87,12 @@ def plan():
               [note(46 + i, 1, 69, d, 7) for i, d in enumerate(lens)]
               + [note(46 + i, 1, 60, d, 10) for i, d in enumerate(lens)]
               + [note(46 + i, 1, 69, d, 1) for i, d in enumerate(lens)], {'lens': lens}))
+    # 12. MONO on FM 1 (stage 38): C held, E over it on beat 2. One voice: E takes over with its own attack,
+    # and once E is let go C sounds again. Mono CH1 goes on before bar 51 and off after it.
+    t.append(('mono', 'MONO на К1: новая нота перебивает, после отпускания снова прежняя', (51, 51),
+              [dict(bar=50, beat_in_bar=4, name='Mono CH1', value=1.0),
+               note(51, 1, 60, 4, 1), note(51, 2, 64, 1, 1),
+               dict(bar=52, beat_in_bar=4, name='Mono CH1', value=0.0)], {'keys': [60, 64, 60, 60]}))
     return t
 
 
@@ -215,156 +223,276 @@ def judge(d):
         lines.append('%-12s %s  %s' % (name, 'OK  ' if ok else 'FAIL', msg))
 
     for name, what, bars, notes, kw in plan():
-        b0, b1 = beat(bars[0]), beat(bars[1] + 1)
-        if name == 'routing':
-            bad = []
-            for k in range(1, 11):
-                on0, on1 = beat(k) + 0.1, beat(k) + 2.9
-                for o in OUTPUTS:
+      try:
+            b0, b1 = beat(bars[0]), beat(bars[1] + 1)
+            if name == 'routing':
+                bad = []
+                for k in range(1, 11):
+                    on0, on1 = beat(k) + 0.1, beat(k) + 2.9
+                    for o in OUTPUTS:
+                        if o not in r.wav:
+                            continue
+                        v = db(r.seg(o, on0, on1))
+                        want = o == 'Main' or o == 'Ch%d' % k
+                        if want and v < SOUND_DB:
+                            bad.append('такт %d %s тихо %.0f' % (k, o, v))
+                        if not want and v > SILENCE_DB:
+                            bad.append('такт %d %s слышно %.0f' % (k, o, v))
+                out(name, not bad, what if not bad else '; '.join(bad[:8]))
+            elif name == 'all-at-once':
+                bad = []
+                for c in range(1, 10):
+                    o = 'Ch%d' % c
+                    if o in r.wav:
+                        for q in range(8):
+                            v = db(r.seg(o, b0 + q + 0.1, b0 + q + 0.9))
+                            if v < SOUND_DB:
+                                bad.append('%s доля %d %.0f' % (o, q + 1, v))
+                out(name, not bad, what if not bad else '; '.join(bad[:8]))
+            elif name in ('psg-pitch', 'fm-pitch'):
+                o, errs = 'Ch%d' % kw['ch'], []
+                if o in r.wav:
+                    for i, k in enumerate(kw['keys']):
+                        s = beat(bars[0] + i // 4, 1 + i % 4)
+                        f = f0(r.seg(o, s + 0.15, s + 0.65), r.rate)
+                        ref = psg_hz(k) if name == 'psg-pitch' else hz(k)
+                        c = 1200 * math.log2(f / ref) if f > 0 else 9999
+                        errs.append((k, c))
+                worst = max((abs(c) for _, c in errs), default=9999)
+                ok = worst < 15 if name == 'psg-pitch' else True
+                out(name, ok, '%s; хуже всего %.0f цент (%s)' % (what, worst,
+                    ' '.join('%d:%+.0f' % (k, c) for k, c in errs)))
+            elif name == 'timing':
+                o = 'Ch%d' % kw['ch']
+                x = r.wav.get(o)
+                if x is None:
+                    continue
+                on = []
+                n = int(round((bars[1] - bars[0] + 1) * BB / kw['step']))
+                ms = r.rate // 1000
+                for i in range(n):
+                    t = beat(bars[0]) + i * kw['step']
+                    seg = r.seg(o, t - 0.1, t + 0.1)
+                    lv = np.array([db(seg[j:j + ms]) for j in range(0, len(seg) - ms, ms)])
+                    if not len(lv):
+                        on.append(None)
+                        continue
+                    floor = np.median(lv[:20])
+                    hit = np.nonzero(lv > max(floor + 10, lv.max() - 6))[0]
+                    on.append(hit[0] - 0.1 * 60000 / r.tempo if len(hit) else None)
+                got = [v for v in on if v is not None]
+                holes = on.count(None)
+                jit = (max(got) - min(got)) if got else 0
+                mean = sum(got) / len(got) if got else 0
+                out(name, holes == 0 and jit <= 5.0,   # 1 ms steps; 3 ms measured in the first run
+                    '%s; дыр %d, сдвиг %.2f мс, разброс %.2f мс'
+                    % (what, holes, mean, jit))
+            elif name == 'velocity':
+                bad, info = [], []
+                for row, c in ((0, 1), (1, 7)):
+                    o = 'Ch%d' % c
                     if o not in r.wav:
                         continue
-                    v = db(r.seg(o, on0, on1))
-                    want = o == 'Main' or o == 'Ch%d' % k
-                    if want and v < SOUND_DB:
-                        bad.append('такт %d %s тихо %.0f' % (k, o, v))
-                    if not want and v > SILENCE_DB:
-                        bad.append('такт %d %s слышно %.0f' % (k, o, v))
-            out(name, not bad, what if not bad else '; '.join(bad[:8]))
-        elif name == 'all-at-once':
-            bad = []
-            for c in range(1, 10):
-                o = 'Ch%d' % c
-                if o in r.wav:
-                    for q in range(8):
-                        v = db(r.seg(o, b0 + q + 0.1, b0 + q + 0.9))
+                    vs = [db(r.seg(o, beat(bars[0] + row, 1 + i) + 0.1, beat(bars[0] + row, 1 + i) + 0.6))
+                          for i in range(4)]
+                    info.append('%s %s' % (o, ' '.join('%.0f' % v for v in vs)))
+                    if any(vs[i + 1] >= vs[i] - 1 for i in range(3)):
+                        bad.append(o)
+                out(name, not bad, '%s; дБ: %s' % (what, ', '.join(info)))
+            elif name == 'hold':
+                bad = []
+                for o in ('Ch1', 'Ch8'):
+                    if o not in r.wav:
+                        continue
+                    for q in range(1, 64):   # quarter beats, the attack left out
+                        v = db(r.seg(o, b0 + q * 0.25, b0 + q * 0.25 + 0.25))
+                        if v < SOUND_DB:
+                            bad.append('%s %.2f доли %.0f' % (o, q * 0.25, v))
+                out(name, not bad, what if not bad else '; '.join(bad[:8]))
+            elif name == 'release':
+                bad = []
+                for c in (1, 7, 10):
+                    o = 'Ch%d' % c
+                    if o not in r.wav:
+                        continue
+                    v_on = db(r.seg(o, b0 + 0.05, b0 + 0.45))
+                    v_off = db(r.seg(o, b0 + 2, b1))
+                    if v_on < SOUND_DB or v_off > SILENCE_DB:
+                        bad.append('%s нота %.0f, после %.0f' % (o, v_on, v_off))
+                out(name, not bad, what if not bad else '; '.join(bad))
+            elif name == 'dac-toggle':
+                bad = []
+                sw = [beat(b) for b in kw['switch']]
+                for o in ('Ch1', 'Ch2'):
+                    if o not in r.wav:
+                        continue
+                    for q in range(1, 16):
+                        w0 = b0 + q
+                        if any(0 <= w0 - x < 1 for x in sw):
+                            continue
+                        v = db(r.seg(o, w0 + 0.1, w0 + 0.9))
                         if v < SOUND_DB:
                             bad.append('%s доля %d %.0f' % (o, q + 1, v))
-            out(name, not bad, what if not bad else '; '.join(bad[:8]))
-        elif name in ('psg-pitch', 'fm-pitch'):
-            o, errs = 'Ch%d' % kw['ch'], []
-            if o in r.wav:
-                for i, k in enumerate(kw['keys']):
-                    s = beat(bars[0] + i // 4, 1 + i % 4)
-                    f = f0(r.seg(o, s + 0.15, s + 0.65), r.rate)
-                    ref = psg_hz(k) if name == 'psg-pitch' else hz(k)
-                    c = 1200 * math.log2(f / ref) if f > 0 else 9999
-                    errs.append((k, c))
-            worst = max((abs(c) for _, c in errs), default=9999)
-            ok = worst < 15 if name == 'psg-pitch' else True
-            out(name, ok, '%s; хуже всего %.0f цент (%s)' % (what, worst,
-                ' '.join('%d:%+.0f' % (k, c) for k, c in errs)))
-        elif name == 'timing':
-            o = 'Ch%d' % kw['ch']
-            x = r.wav.get(o)
-            if x is None:
-                continue
-            on = []
-            n = int(round((bars[1] - bars[0] + 1) * BB / kw['step']))
-            ms = r.rate // 1000
-            for i in range(n):
-                t = beat(bars[0]) + i * kw['step']
-                seg = r.seg(o, t - 0.1, t + 0.1)
-                lv = np.array([db(seg[j:j + ms]) for j in range(0, len(seg) - ms, ms)])
-                if not len(lv):
-                    on.append(None)
-                    continue
-                floor = np.median(lv[:20])
-                hit = np.nonzero(lv > max(floor + 10, lv.max() - 6))[0]
-                on.append(hit[0] - 0.1 * 60000 / r.tempo if len(hit) else None)
-            got = [v for v in on if v is not None]
-            holes = on.count(None)
-            jit = (max(got) - min(got)) if got else 0
-            mean = sum(got) / len(got) if got else 0
-            out(name, holes == 0 and jit <= 5.0,   # 1 ms steps; 3 ms measured in the first run
-                '%s; дыр %d, сдвиг %.2f мс, разброс %.2f мс'
-                % (what, holes, mean, jit))
-        elif name == 'velocity':
-            bad, info = [], []
-            for row, c in ((0, 1), (1, 7)):
-                o = 'Ch%d' % c
+                out(name, not bad, what if not bad else '; '.join(bad[:8]))
+            elif name in ('bend', 'bend-edge'):
+                o = 'Ch%d' % kw['ch']
                 if o not in r.wav:
                     continue
-                vs = [db(r.seg(o, beat(bars[0] + row, 1 + i) + 0.1, beat(bars[0] + row, 1 + i) + 0.6))
-                      for i in range(4)]
-                info.append('%s %s' % (o, ' '.join('%.0f' % v for v in vs)))
-                if any(vs[i + 1] >= vs[i] - 1 for i in range(3)):
-                    bad.append(o)
-            out(name, not bad, '%s; дБ: %s' % (what, ', '.join(info)))
-        elif name == 'hold':
-            bad = []
-            for o in ('Ch1', 'Ch8'):
-                if o not in r.wav:
-                    continue
-                for q in range(1, 64):   # quarter beats, the attack left out
-                    v = db(r.seg(o, b0 + q * 0.25, b0 + q * 0.25 + 0.25))
-                    if v < SOUND_DB:
-                        bad.append('%s %.2f доли %.0f' % (o, q * 0.25, v))
-            out(name, not bad, what if not bad else '; '.join(bad[:8]))
-        elif name == 'release':
-            bad = []
-            for c in (1, 7, 10):
-                o = 'Ch%d' % c
-                if o not in r.wav:
-                    continue
-                v_on = db(r.seg(o, b0 + 0.05, b0 + 0.45))
-                v_off = db(r.seg(o, b0 + 2, b1))
-                if v_on < SOUND_DB or v_off > SILENCE_DB:
-                    bad.append('%s нота %.0f, после %.0f' % (o, v_on, v_off))
-            out(name, not bad, what if not bad else '; '.join(bad))
-        elif name == 'dac-toggle':
-            bad = []
-            sw = [beat(b) for b in kw['switch']]
-            for o in ('Ch1', 'Ch2'):
-                if o not in r.wav:
-                    continue
-                for q in range(1, 16):
-                    w0 = b0 + q
-                    if any(0 <= w0 - x < 1 for x in sw):
+                if name == 'bend':
+                    got = []
+                    for i, want in enumerate(kw['cents']):
+                        s0 = b0 + i
+                        f = f0(r.seg(o, s0 + 0.3, s0 + 0.75), r.rate)
+                        got.append(1200 * math.log2(f / hz(69)) - want if f > 0 else 9999)
+                    worst = max(abs(c) for c in got)
+                    out(name, worst < 25, '%s; ошибка, цент: %s' % (what, ' '.join('%+.0f' % c for c in got)))
+                else:
+                    fa = f0(r.seg(o, b0 + 0.15, b0 + 0.65), r.rate)
+                    fb = f0(r.seg(o, b0 + 1.15, b0 + 1.65), r.rate)
+                    c = 1200 * math.log2(fb / fa) if fa > 0 and fb > 0 else 9999
+                    out(name, abs(c) < 25, '%s; разница %.0f цент (%.1f и %.1f Гц)' % (what, c, fa, fb))
+            elif name == 'psg-hold':
+                info = []
+                ms = r.rate // 1000
+                for o in ('Ch7', 'Ch10', 'Ch1'):
+                    if o not in r.wav:
                         continue
-                    v = db(r.seg(o, w0 + 0.1, w0 + 0.9))
-                    if v < SOUND_DB:
-                        bad.append('%s доля %d %.0f' % (o, q + 1, v))
-            out(name, not bad, what if not bad else '; '.join(bad[:8]))
-        elif name in ('bend', 'bend-edge'):
-            o = 'Ch%d' % kw['ch']
-            if o not in r.wav:
-                continue
-            if name == 'bend':
+                    row = []
+                    for i, d in enumerate(kw['lens']):
+                        s0 = beat(bars[0] + i)
+                        seg = r.seg(o, s0, s0 + 4)
+                        lv = np.array([db(seg[j:j + ms]) for j in range(0, len(seg) - ms, ms)])
+                        off = int(d * 60000 / r.tempo)
+                        ref = np.median(lv[max(off - 30, 5):off]) if off > 10 else lv[5]
+                        low = np.nonzero(lv[off:] < ref - 3)[0]
+                        row.append('%g:%s' % (d, '%d мс' % low[0] if len(low) else '-'))
+                    info.append('%s %s' % (o, ' '.join(row)))
+                out(name, True, '%s; спад на 3 дБ после note-off: %s' % (what, ', '.join(info)))
+            elif name == 'mono':
                 got = []
-                for i, want in enumerate(kw['cents']):
-                    s0 = b0 + i
-                    f = f0(r.seg(o, s0 + 0.3, s0 + 0.75), r.rate)
-                    got.append(1200 * math.log2(f / hz(69)) - want if f > 0 else 9999)
-                worst = max(abs(c) for c in got)
-                out(name, worst < 25, '%s; ошибка, цент: %s' % (what, ' '.join('%+.0f' % c for c in got)))
-            else:
-                fa = f0(r.seg(o, b0 + 0.15, b0 + 0.65), r.rate)
-                fb = f0(r.seg(o, b0 + 1.15, b0 + 1.65), r.rate)
-                c = 1200 * math.log2(fb / fa) if fa > 0 and fb > 0 else 9999
-                out(name, abs(c) < 25, '%s; разница %.0f цент (%.1f и %.1f Гц)' % (what, c, fa, fb))
-        elif name == 'psg-hold':
-            info = []
-            ms = r.rate // 1000
-            for o in ('Ch7', 'Ch10', 'Ch1'):
-                if o not in r.wav:
-                    continue
-                row = []
-                for i, d in enumerate(kw['lens']):
-                    s0 = beat(bars[0] + i)
-                    seg = r.seg(o, s0, s0 + 4)
-                    lv = np.array([db(seg[j:j + ms]) for j in range(0, len(seg) - ms, ms)])
-                    off = int(d * 60000 / r.tempo)
-                    ref = np.median(lv[max(off - 30, 5):off]) if off > 10 else lv[5]
-                    low = np.nonzero(lv[off:] < ref - 3)[0]
-                    row.append('%g:%s' % (d, '%d мс' % low[0] if len(low) else '-'))
-                info.append('%s %s' % (o, ' '.join(row)))
-            out(name, True, '%s; спад на 3 дБ после note-off: %s' % (what, ', '.join(info)))
+                for i, k in enumerate(kw['keys']):
+                    f = f0(r.seg('Ch1', b0 + i + 0.2, b0 + i + 0.8), r.rate)
+                    got.append(1200 * math.log2(f / hz(k)) if f > 0 else 9999)
+                others = max(db(r.seg('Ch%d' % c, b0, b0 + 4)) for c in range(2, 7) if 'Ch%d' % c in r.wav)
+                ok = max(abs(c) for c in got) < 30 and others < SILENCE_DB
+                out(name, ok, '%s; ошибка высоты по долям, цент: %s; соседние FM %.0f дБ'
+                    % (what, ' '.join('%+.0f' % c for c in got), others))
+      except (ValueError, ZeroDivisionError, IndexError) as e:   # bars not recorded in this run
+        out(name, False, 'нет данных (%s)' % e)
     lines.append('итог: %s' % ('ВСЁ OK' if not fails else 'ошибок %d' % fails))
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, 'summary.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     print('\n'.join(lines))
     return fails
+
+
+# --- Projects of their own (built by the bitwig-probe session): drawn automation and two instances ---
+
+def wav_of(d, track):
+    """Mono samples, rate and start beat of one recorded track ('REC A Ch1' -> audio_REC_A_Ch1.wav)."""
+    meta = json.load(open(os.path.join(d, 'audio.json'), encoding='utf-8'))
+    x, rate = read_wav(os.path.join(d, 'audio_%s.wav' % track.replace(' ', '_').replace('/', '_')))
+    tr = meta.get('tracks', {}).get(track, {})
+    return x, rate, tr.get('start_beat', 0.0), tr.get('tempo', meta.get('tempo', 120.0))
+
+
+def seg_of(w, b0, b1):
+    x, rate, start, tempo = w
+    s = rate * 60.0 / tempo
+    return x[max(int((b0 - start) * s), 0):max(int((b1 - start) * s), 0)]
+
+
+def side_config(name, set_rel, extra):
+    """A config next to the main one for another test project in bitwig-probe/sets."""
+    c = json.load(open(CFG, encoding='utf-8'))
+    c['set'] = os.path.join(os.path.dirname(os.path.abspath(PROBE)), 'sets', set_rel)
+    c['copy_name'], c['out_dir'] = 'MDMI %s Auto' % name, os.path.join(REPO, 'build', 'bitwig-probe-' + name.lower())
+    c.update(extra)
+    os.makedirs(OUT, exist_ok=True)
+    path = os.path.join(OUT, name.lower() + '.json')
+    json.dump(c, open(path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    return path, c['out_dir']
+
+
+def probe_run(cfg, bars, notes):
+    path = os.path.join(OUT, os.path.basename(cfg)[:-5] + '-notes.json')
+    json.dump({'notes': notes}, open(path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    waited = 0
+    while True:
+        p = subprocess.run([sys.executable, PROBE, 'run', '--config', cfg, '--bars', bars, '--notes', path])
+        if p.returncode != 3 or waited >= WAIT_MAX:
+            return p.returncode
+        time.sleep(WAIT_STEP)
+        waited += WAIT_STEP
+
+
+def automation():
+    """MDMI Automation: lines drawn in the arrangement (bitwig-probe session, by mouse). DAC Enable Off, On at
+    3.1, Off at 5.1 (steps); Ch1 Volume 0 up to 7.1, rising to 127 at 9.1, 127 after. Notes go to the NOTES
+    track: a launcher clip on MDMI's own track would switch its arrangement automation off.
+    FM 2 holds bars 1-6: D80, the ROM presses it again after each DAC switch. FM 6 holds bars 1-6: silent from
+    the DAC on and not pressed again after it (D80). FM 1 strikes every beat of bars 6-10 to show the volume."""
+    cfg, d = side_config('Automation', 'MDMI Automation/MDMI Automation.bwproject', {'play_track': 'NOTES'})
+    notes = [note(1, 1, 64, 24, 2), note(1, 1, 67, 24, 6)]
+    notes += [note(b, q, 60, 0.5, 1) for b in range(6, 11) for q in (1, 2, 3, 4)]
+    code = probe_run(cfg, '1-10', notes)
+    if code != 0:
+        print('probe.py вышел с кодом %d' % code)
+        return 2
+    c1, c2, c6 = wav_of(d, 'REC Ch1'), wav_of(d, 'REC Ch2'), wav_of(d, 'REC Ch6')
+    lines, fails = [], 0
+
+    def bars_db(w, b0, b1):
+        return [db(seg_of(w, beat(b) + 0.25, beat(b) + 3.75)) for b in range(b0, b1 + 1)]
+
+    lv2, lv6 = bars_db(c2, 1, 6), bars_db(c6, 1, 6)
+    ok = lv6[0] > SOUND_DB and lv6[1] > SOUND_DB and lv6[2] < SILENCE_DB and lv6[3] < SILENCE_DB
+    ok = ok and min(lv2) > SOUND_DB
+    fails += not ok
+    lines.append('auto-dac     %s  линия DAC Enable на 3.1 и 5.1: К6 FM звучит в 1-2, молчит в 3-4 (D80: '
+                 'после DAC не нажимается); К2 звучит все шесть тактов (ROM нажимает заново); дБ К6 %s, К2 %s'
+                 % ('OK  ' if ok else 'FAIL', ' '.join('%.0f' % v for v in lv6), ' '.join('%.0f' % v for v in lv2)))
+    peaks = []
+    for b in range(6, 11):
+        hits = [seg_of(c1, beat(b, q), beat(b, q) + 0.25) for q in (1, 2, 3, 4)]
+        peaks.append([20 * math.log10(max(float(np.abs(h).max()), 1e-10)) if len(h) else -200 for h in hits])
+    flat = [v for row in peaks[1:3] for v in row]
+    rising = all(flat[k + 1] >= flat[k] - 0.5 for k in range(len(flat) - 1)) and flat[-1] > flat[0] + 12
+    ok = rising and max(peaks[0]) < SILENCE_DB and min(peaks[3] + peaks[4]) > max(flat) - 1.5
+    fails += not ok
+    lines.append('auto-volume  %s  линия Ch1 Volume: удары К1 молчат в 6, растут в 7-8, громко в 9-10; '
+                 'пик дБ %s' % ('OK  ' if ok else 'FAIL', ' | '.join(' '.join('%.0f' % v for v in r) for r in peaks)))
+    print(chr(10).join(lines))
+    return 1 if fails else 0
+
+
+def two():
+    """MDMI Two: two instances play at once and each records only its own notes (embedded BlastEm each)."""
+    cfg, d = side_config('Two', 'MDMI Two/MDMI Two.bwproject',
+                         {'play_track': 'MDMI A', 'audio_tracks': ['REC A', 'REC B', 'REC A Ch1', 'REC B Ch1']})
+    notes = ([dict(note(1, 1, 60, 8, 1), track='MDMI A'), dict(note(2, 1, 67, 4, 1), track='MDMI B')]
+             + [dict(note(4, 1 + i, 72 + i, 0.75, 7), track='MDMI A') for i in range(4)])
+    code = probe_run(cfg, '1-4', notes)
+    if code != 0:
+        print('probe.py вышел с кодом %d' % code)
+        return 2
+    a, b = wav_of(d, 'REC A Ch1'), wav_of(d, 'REC B Ch1')
+    ma, mb = wav_of(d, 'REC A'), wav_of(d, 'REC B')
+    lines, fails = [], 0
+    fa = [f0(seg_of(a, beat(k) + 0.3, beat(k) + 0.9), a[1]) for k in (1, 2)]
+    fb = f0(seg_of(b, beat(2) + 0.3, beat(2) + 0.9), b[1])
+    quiet_b1 = db(seg_of(mb, beat(1) + 0.1, beat(1) + 3.9))
+    quiet_b4 = db(seg_of(mb, beat(4) + 0.1, beat(4) + 3.9))
+    loud_a4 = db(seg_of(ma, beat(4) + 0.1, beat(4) + 3.9))
+    cents = [1200 * math.log2(f / hz(k)) if f > 0 else 9999 for f, k in ((fa[0], 60), (fa[1], 60), (fb, 67))]
+    ok = max(abs(c) for c in cents) < 30 and quiet_b1 < SILENCE_DB and quiet_b4 < SILENCE_DB and loud_a4 > SOUND_DB
+    fails += not ok
+    lines.append('two          %s  два экземпляра: A держит 60, B играет 67 со 2-го такта, A один в 4-м; '
+                 'высота, цент %s; B молчит в 1 и 4: %.0f %.0f дБ; A в 4: %.0f дБ'
+                 % ('OK  ' if ok else 'FAIL', ' '.join('%+.0f' % c for c in cents), quiet_b1, quiet_b4, loud_a4))
+    print(chr(10).join(lines))
+    return 1 if fails else 0
 
 
 def run():
@@ -390,5 +518,9 @@ if __name__ == '__main__':
         write_notes()
     elif cmd == 'run':
         sys.exit(run())
+    elif cmd == 'automation':
+        sys.exit(automation())
+    elif cmd == 'two':
+        sys.exit(two())
     elif cmd == 'judge':
         sys.exit(1 if judge(sys.argv[2] if len(sys.argv) > 2 else TOOL_OUT) else 0)
