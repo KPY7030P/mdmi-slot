@@ -1,0 +1,8 @@
+{
+  "set": "../../../MYPLUGINS/bitwig-probe/sets/MDMI Test/MDMI Test.bwproject",
+  "play_track": "MDMI",
+  "audio_tracks": ["REC Main", "REC Ch1", "REC Ch2", "REC Ch3", "REC Ch4", "REC Ch5",
+                   "REC Ch6", "REC Ch7", "REC Ch8", "REC Ch9", "REC Ch10"],
+  "copy_name": "MDMI Auto",
+  "out_dir": "build/bitwig-probe"
+}
