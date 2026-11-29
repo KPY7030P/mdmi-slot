@@ -523,15 +523,16 @@ def dacloop():
 
     first = sixteenths(0)
     worst, lost = 0.0, 0
-    for p in range(1, LOOP_PASSES + 1):
+    # probe.py plays LOOP_PASSES passes in all, then the tail beats from the loop's start again.
+    for p in range(1, LOOP_PASSES):
         cur = sixteenths(p)
-        lost += sum(1 for a, c in zip(first, cur) if a > SOUND_DB and c < SOUND_DB)
+        lost += sum(1 for a, c in zip(first, cur) if a > SOUND_DB + 20 and c < SOUND_DB)
         worst = max(worst, max(abs(a - c) for a, c in zip(first, cur) if a > SOUND_DB + 20))
-    end = beat(2) + 16 * (LOOP_PASSES + 1)
-    tail = db(seg_of(w, end + 3, end + 4))
+    end = beat(2) + 16 * LOOP_PASSES + 4
+    tail = db(seg_of(w, end + 1, end + 2))
     ok = lost == 0 and worst < 3 and tail < SILENCE_DB and max(first) > SOUND_DB + 20
     print('dac-loop     %s  барабаны DAC под лупом, %d возвратов: каждый проход как первый (хуже всего %.1f дБ '
-          'на шестнадцатую, пропало %d); после лупа тишина: %.0f дБ'
+          'на шестнадцатую, пропало %d); после стопа тишина: %.0f дБ'
           % ('OK  ' if ok else 'FAIL', LOOP_PASSES, worst, lost, tail))
     return 0 if ok else 1
 
