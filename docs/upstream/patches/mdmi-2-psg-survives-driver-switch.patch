@@ -1,3 +1,39 @@
+From 52abb7597d08c7568d12b78f7731a0537a8a3343 Mon Sep 17 00:00:00 2001
+From: Trojan_247 <22715416+KPY7030P@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:53:15 +0300
+Subject: [PATCH] fix: PSG notes keep their pitch and level when the DAC is
+ switched
+
+CC 78 loads another Z80 driver, and SGDK's Z80_loadDriver resets the PSG
+(PSG_reset: tone 0 and silence on every channel). MDMI's PSG shadow still
+held the old tone and attenuation, and MDMI writes a register only when
+its value changes, so a held PSG note dropped to tone 0, a low buzz, or
+stayed silent until its envelope changed level.
+
+To hear it: hold C5 on MIDI channel 7 (PSG 1), then send CC 78 = 127 on
+MIDI channel 6.
+
+midi_psg_chip_reset() sets the shadow to what the chip now holds and
+writes every sounding note's tone and level again; enable_dac calls it
+after synth_enable_dac.
+
+Held FM notes are hit by the same reset (the YM2612 is reset too) and go
+silent until the next note; that part is not in this patch.
+
+Tested: make test green on v1.34 with this patch (docker-sgdk:v2.00-mw-bs,
+with the apt sources moved to archive.debian.org and setarch -R), one new
+unit test, test_midi_psg_note_sounds_on_after_dac_switch. Not checked on
+hardware; the reset is SGDK's own code. The same fix, with the FM part,
+runs in the MDMI build of the MDMI Slot plugin.
+---
+ src/midi.c                 |  2 ++
+ src/midi_psg.c             | 16 ++++++++++++++++
+ src/midi_psg.h             |  1 +
+ tests/unit/main.c          |  1 +
+ tests/unit/test_midi_psg.c | 15 ++++++++++++++-
+ tests/unit/test_midi_psg.h |  3 ++-
+ 6 files changed, 36 insertions(+), 2 deletions(-)
+
 diff --git a/src/midi.c b/src/midi.c
 index 5145b6a..ef00214 100644
 --- a/src/midi.c

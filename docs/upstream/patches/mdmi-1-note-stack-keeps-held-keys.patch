@@ -1,3 +1,49 @@
+From f7d4d86d6f25ba368a8261762d1c25071c706b3f Mon Sep 17 00:00:00 2001
+From: Trojan_247 <22715416+KPY7030P@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:53:10 +0300
+Subject: [PATCH] fix: note stack keeps the keys that are still held
+
+On a channel that plays one voice at a time, midi_note_off removed the
+released key and then popped the next one. When the released key was not
+the sounding one, the pop threw away a key that was still held:
+
+1. Hold C, then D. The stack is C D, and D sounds.
+2. Release C. C is removed and D is popped: the stack is empty, while D
+   still sounds and is held.
+3. Press E, then release it. The channel goes silent although D is held.
+
+With portamento the same loss shows in a legato chain: press each note
+before releasing the previous one, five times, and from the third note on
+each note strikes instead of gliding.
+
+midi_note_off now reads the top with a new note_priority_peek instead of
+popping it, so the stack stays equal to the keys held, and the push for
+portamento, which only undid the pop, goes. Two more places forgot state:
+
+- all_notes_off empties the channel's stack; before, a Note Off after
+  All Notes Off could start one of the old keys again;
+- dev_chan_note_off and all_notes_off clear glideTargetPitch; a voice
+  released mid-glide kept its target, and when it later took a note for
+  another MIDI channel (remap, dynamic mode) that note glided to the old
+  target without a key-on.
+
+No message changes meaning. Behaviour changes only where v1.34 went
+silent or struck.
+
+Tested: make test green on v1.34 with this patch (docker-sgdk:v2.00-mw-bs,
+with the apt sources moved to archive.debian.org and setarch -R), five new
+unit tests in test_midi_portamento.c. Not checked on hardware (68000 logic
+only, no timing). The same code runs in the MDMI build of the MDMI Slot
+plugin.
+---
+ src/midi.c                        |  10 +-
+ src/note_priority.c               |  10 ++
+ src/note_priority.h               |   1 +
+ tests/unit/main.c                 |   5 +
+ tests/unit/test_midi_portamento.c | 146 ++++++++++++++++++++++++++++++
+ tests/unit/test_midi_portamento.h |   5 +
+ 6 files changed, 175 insertions(+), 2 deletions(-)
+
 diff --git a/src/midi.c b/src/midi.c
 index 5145b6a..1963350 100644
 --- a/src/midi.c
