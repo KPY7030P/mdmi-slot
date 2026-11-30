@@ -127,6 +127,12 @@ timeout 600 ./reg_test.exe "$WIN_ROOT/tools/test/files" > "$log" 2>&1
 code=$?
 grep -E "FAIL|PASSED|FAILED" "$log"
 [ "$code" = 0 ] || fail "reg_test: exit $code"
+# D67 amendment: the screen's limits alone, where the numbers repeat (the full run above only prints them).
+log="$OUT/reg_test_screen.log"
+timeout 300 ./reg_test.exe "$WIN_ROOT/tools/test/files" --screen > "$log" 2>&1
+code=$?
+grep -E "one note's frames|FAIL|PASSED|FAILED" "$log"
+[ "$code" = 0 ] || fail "reg_test --screen: exit $code"
 fi
 
 # Stage 58 (D99): the DAC loop of bars 111-114, one seed per fresh process (inside the run above a seed has
